@@ -1,0 +1,33 @@
+.page{position:relative;isolation:isolate;--film-turn:0deg;--film-depth:0px;--heading-depth:0px;--tilt-x:0deg;--tilt-y:0deg;--orbit-x:0px;--orbit-y:0px}
+.scene-particles{position:fixed;inset:0;width:100%;height:100%;pointer-events:none;z-index:0}
+.scene-atmosphere{position:fixed;inset:0;overflow:hidden;pointer-events:none;z-index:0}
+.scene-atmosphere i{position:absolute;width:300px;height:300px;border-radius:50%;border:1px solid #ffffff23;box-shadow:inset -18px -18px 40px #ffffff05,inset 15px 15px 45px #ffffff12;translate:var(--orbit-x) var(--orbit-y);animation:orb-drift 19s ease-in-out infinite}
+.scene-atmosphere i:nth-child(1){top:12%;left:42%;width:110px;height:110px;background:radial-gradient(circle at 30% 25%,#ffffff20,transparent 65%)}
+.scene-atmosphere i:nth-child(2){top:52%;left:-110px;animation-delay:-8s}
+.scene-atmosphere i:nth-child(3){right:-100px;top:8%;width:220px;height:220px;animation-delay:-13s}
+.page>.nav,.page>.hero,.page>footer,.page>.rights-note{position:relative;z-index:1}
+.scroll-meter{position:fixed;left:0;top:0;width:100%;height:3px;background:var(--lime);transform-origin:left;transform:scaleX(var(--scroll-progress,0));z-index:20;pointer-events:none;box-shadow:0 0 12px #d0f24b66}
+.page .hero-copy h1{translate:0 var(--heading-depth);text-shadow:0 4px 30px #18456a15}
+.page .film-art{rotate:var(--film-turn);translate:0 var(--film-depth);perspective:1100px}
+.page .film-layer{transform:rotateY(-9deg) rotateX(7deg);transform-style:preserve-3d}
+.page .film-strip{filter:drop-shadow(0 3px 0 #526e80) drop-shadow(0 6px 0 #1b3448) drop-shadow(15px 32px 20px #123d5b45)}
+.page .film-orbit{border-color:#ffffff55;box-shadow:0 0 35px #ffffff13;translate:var(--orbit-x) var(--orbit-y)}
+.page .workspace{transform:perspective(1200px) rotateX(var(--tilt-x)) rotateY(var(--tilt-y));box-shadow:0 3px 0 #d6e8ed,0 7px 0 #b1cbd83b,0 30px 65px #184a6c35;transform-origin:center}
+.page .workspace:focus-within{transform:none}
+.page .studio-mark{box-shadow:2px 4px 0 #c9dcdf5c,5px 9px 20px #24405012}
+.page .source-tags span{transition:transform .3s,background .3s,box-shadow .3s}
+.page .source-tags span:hover{transform:perspective(500px) translateY(-4px) rotateX(10deg);background:#ffffff25;box-shadow:0 8px 20px #1b456322}
+.page .below>div{transition:transform .3s}.page .below>div:hover{transform:translateY(-5px)}
+@keyframes orb-drift{0%,100%{transform:translate3d(0,0,0) scale(1)}50%{transform:translate3d(22px,-30px,0) scale(1.07)}}
+@media(max-width:820px){.scene-atmosphere i:nth-child(2){display:none}.page .film-layer{transform:rotateY(-4deg) rotateX(3deg)}.page .workspace{transform:none}.scene-atmosphere i{opacity:.6}}
+@media(prefers-reduced-motion:reduce){.scene-particles,.scene-atmosphere,.scroll-meter{display:none}.page .film-art,.page .hero-copy h1{rotate:none;translate:none}.page .workspace,.page .film-layer{transform:none}.page .source-tags span:hover,.page .below>div:hover{transform:none}}
+.motion-toggle{position:fixed;right:18px;bottom:16px;z-index:30;display:flex;align-items:center;gap:7px;border:1px solid #ffffff70;border-radius:99px;background:#214b67d9;backdrop-filter:blur(12px);color:white;font-size:10px;padding:9px 12px;box-shadow:0 4px 16px #173e5820}.motion-toggle>span{width:5px;height:5px;border-radius:50%;background:#a5b9c6}.motion-toggle[aria-pressed=true]>span{background:var(--lime)}
+.page[data-motion=full] .scene-particles,.page[data-motion=full] .scene-atmosphere,.page[data-motion=full] .scroll-meter{display:block}
+.page[data-motion=full] .film-art{rotate:var(--film-turn);translate:0 var(--film-depth)}
+.page[data-motion=full] .hero-copy h1{translate:0 var(--heading-depth)}
+.page[data-motion=full] .scene-atmosphere i{animation:orb-drift 19s ease-in-out infinite!important}
+.page[data-motion=full] .film-strip{animation:float 8s ease-in-out infinite!important}
+.page[data-motion=full] .workspace:not(:focus-within){transform:perspective(1200px) rotateX(var(--tilt-x)) rotateY(var(--tilt-y))}
+.page[data-motion=reduced] .scene-particles,.page[data-motion=reduced] .scene-atmosphere,.page[data-motion=reduced] .scroll-meter{display:none}
+.page[data-motion=reduced] .film-strip{animation:none!important}
+.page[data-motion=reduced] .film-art,.page[data-motion=reduced] .hero-copy h1{rotate:none;translate:none}

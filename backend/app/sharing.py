@@ -1,0 +1,295 @@
+"""Temporary, code-based rooms with one sender and multiple downloaders."""
+import hashlib
+import hmac
+import re
+import secrets
+import shutil
+import threading
+import time
+import uuid
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from fastapi import APIRouter, File, Header, HTTPException, Request, UploadFile
+from fastapi.responses import FileResponse
+from pydantic import BaseModel, Field
+
+from .config import get_settings
+from .jobs import job_store
+
+
+settings = get_settings()
+router = APIRouter(prefix="/api/share", tags=["File sharing"])
+ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+
+
+def digest(token: str) -> str:
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+@dataclass
+class SharedFile:
+    id: str
+    name: str
+    size: int
+    created_at: float
+    path: Path
+
+
+@dataclass
+class Room:
+    code: str
+    host: str
+    expires_at: float
+    secret: bytes = field(default_factory=lambda: secrets.token_bytes(32))
+    members: dict[str, float] = field(default_factory=dict)
+    files: dict[str, SharedFile] = field(default_factory=dict)
+    pending: dict[str, int] = field(default_factory=dict)
+
+
+class RoomStore:
+    def __init__(self):
+        self.rooms: dict[str, Room] = {}
+        self.lock = threading.RLock()
+        self.rate_events: dict[tuple[str, str], list[float]] = {}
+
+    def directory(self, code: str) -> Path:
+        # Only server-generated codes are used to construct filesystem paths.
+        if not re.fullmatch(r"[A-Z2-9]{8}", code):
+            raise HTTPException(404, "Room not found or expired. Check the code.")
+        return Path(settings.storage_dir) / "sharing" / code
+
+    def limit(self, request: Request, action: str, maximum: int):
+        key = (request.client.host if request.client else "unknown", action)
+        now = time.time()
+        with self.lock:
+            self.rate_events = {k: [t for t in v if now - t < 60] for k, v in self.rate_events.items() if v and now - v[-1] < 60}
+            recent = self.rate_events.setdefault(key, [])
+            if len(recent) >= maximum:
+                raise HTTPException(429, "Too many requests. Wait a minute and try again.")
+            recent.append(now)
+
+    def room(self, code: str) -> Room:
+        code = code.upper()
+        room = self.rooms.get(code)
+        if not room or room.expires_at <= time.time():
+            raise HTTPException(404, "Room not found or expired. Check the code.")
+        return room
+
+    def authorize(self, code: str, authorization: str | None, host_only=False) -> Room:
+        room = self.room(code)
+        token = authorization.removeprefix("Bearer ") if authorization else ""
+        identity = digest(token)
+        if not token or identity not in room.members or (host_only and not hmac.compare_digest(identity, room.host)):
+            raise HTTPException(403, "Only the sender can perform this action." if host_only else "Join this room before accessing its files.")
+        room.members[identity] = time.time()
+        return room
+
+    def snapshot(self, room: Room) -> dict:
+        now = time.time()
+        return {
+            "code": room.code, "expires_at": room.expires_at,
+            "online_count": sum(now - seen < 30 for seen in room.members.values()),
+            "files": [{"id": f.id, "name": f.name, "size": f.size, "created_at": f.created_at} for f in room.files.values()],
+            "max_file_bytes": settings.share_max_file_bytes, "max_room_bytes": settings.share_max_room_bytes,
+            "used_bytes": sum(f.size for f in room.files.values()),
+        }
+
+    def create(self) -> dict:
+        with self.lock:
+            if sum(room.expires_at > time.time() for room in self.rooms.values()) >= settings.share_max_rooms:
+                raise HTTPException(503, "All sharing rooms are currently in use. Try again later.")
+            code = "".join(secrets.choice(ALPHABET) for _ in range(8))
+            while code in self.rooms:
+                code = "".join(secrets.choice(ALPHABET) for _ in range(8))
+            token = secrets.token_urlsafe(32)
+            room = Room(code, digest(token), time.time() + settings.share_room_ttl_seconds)
+            room.members[room.host] = time.time()
+            self.rooms[code] = room
+            return {**self.snapshot(room), "token": token, "role": "sender"}
+
+    def join(self, code: str) -> dict:
+        with self.lock:
+            room = self.room(code.upper())
+            if sum(time.time() - seen < 30 for seen in room.members.values()) >= 50:
+                raise HTTPException(409, "This room already has 50 connected participants.")
+            token = secrets.token_urlsafe(32)
+            # Discard stale receiver sessions so reconnects cannot grow the room indefinitely.
+            room.members = {key: seen for key, seen in room.members.items() if key == room.host or time.time() - seen < 300}
+            room.members[digest(token)] = time.time()
+            return {**self.snapshot(room), "token": token, "role": "receiver"}
+
+    def begin_upload(self, code: str, authorization: str | None, size: int) -> tuple[str, Path]:
+        with self.lock:
+            room = self.authorize(code, authorization, host_only=True)
+            if size < 0 or size > settings.share_max_file_bytes:
+                raise HTTPException(413, f"Each file can be up to {settings.share_max_file_bytes // (1024 * 1024)} MB.")
+            if len(room.files) + len(room.pending) >= 50:
+                raise HTTPException(409, "A room can contain up to 50 files. Create another room to send more.")
+            used = sum(f.size for f in room.files.values()) + sum(room.pending.values())
+            if used + size > settings.share_max_room_bytes:
+                raise HTTPException(413, "This room has reached its storage limit. Create another room.")
+            total = sum(sum(f.size for f in r.files.values()) + sum(r.pending.values()) for r in self.rooms.values())
+            if total + size > settings.share_max_total_bytes:
+                raise HTTPException(503, "Sharing storage is full. Try again after another room expires.")
+            file_id = uuid.uuid4().hex
+            directory = self.directory(room.code)
+            directory.mkdir(parents=True, exist_ok=True)
+            room.pending[file_id] = size
+            return file_id, directory / file_id
+
+    def finish_upload(self, code: str, file_id: str, path: Path, name: str, size: int):
+        with self.lock:
+            room = self.room(code)
+            if room.pending.get(file_id) != size:
+                raise HTTPException(400, "The file upload was incomplete. Please retry.")
+            room.pending.pop(file_id)
+            safe_name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name or "file").strip(" .")[:180] or "file"
+            room.files[file_id] = SharedFile(file_id, safe_name, size, time.time(), path)
+
+    def abort_upload(self, code: str, file_id: str, path: Path):
+        with self.lock:
+            if code.upper() in self.rooms:
+                self.rooms[code.upper()].pending.pop(file_id, None)
+        path.unlink(missing_ok=True)
+
+    def cleanup(self):
+        with self.lock:
+            expired = [code for code, room in self.rooms.items() if room.expires_at <= time.time()]
+            for code in expired:
+                self.rooms.pop(code)
+        for code in expired:
+            shutil.rmtree(self.directory(code), ignore_errors=True)
+        # Remove leftovers from a previous server process after the normal room lifetime.
+        root = Path(settings.storage_dir) / "sharing"
+        if root.is_dir():
+            for path in root.iterdir():
+                if path.is_dir() and re.fullmatch(r"[A-Z2-9]{8}", path.name):
+                    with self.lock:
+                        active = path.name in self.rooms
+                    try:
+                        modified = path.stat().st_mtime
+                    except FileNotFoundError:
+                        continue
+                    if not active and time.time() - modified > settings.share_room_ttl_seconds:
+                        shutil.rmtree(path, ignore_errors=True)
+
+
+room_store = RoomStore()
+
+
+@router.post("/rooms", status_code=201)
+def create_room(request: Request):
+    room_store.limit(request, "create", 5)
+    return room_store.create()
+
+
+class JoinRequest(BaseModel):
+    code: str = Field(min_length=8, max_length=8, pattern=r"^[A-Za-z2-9]{8}$")
+
+
+@router.post("/join")
+def join_room(body: JoinRequest, request: Request):
+    room_store.limit(request, "join", 30)
+    return room_store.join(body.code)
+
+
+@router.get("/rooms/{code}")
+def room_status(code: str, authorization: str | None = Header(default=None)):
+    with room_store.lock:
+        return room_store.snapshot(room_store.authorize(code, authorization))
+
+
+@router.post("/rooms/{code}/files", status_code=201)
+def upload_file(code: str, file: UploadFile = File(...), authorization: str | None = Header(default=None)):
+    file_id, destination = None, None
+    try:
+        if file.size is None:
+            raise HTTPException(400, "File size could not be determined.")
+        file_id, destination = room_store.begin_upload(code, authorization, file.size)
+        copied = 0
+        with destination.open("wb") as output:
+            while chunk := file.file.read(1024 * 1024):
+                copied += len(chunk)
+                if copied > file.size:
+                    raise HTTPException(400, "The upload size changed. Please retry.")
+                output.write(chunk)
+        room_store.finish_upload(code, file_id, destination, file.filename or "file", copied)
+        return {"file_id": file_id}
+    except Exception:
+        if file_id and destination:
+            room_store.abort_upload(code, file_id, destination)
+        raise
+    finally:
+        file.file.close()
+
+
+class ClipRequest(BaseModel):
+    job_id: str = Field(pattern=r"^[a-f0-9]{32}$")
+
+
+@router.post("/rooms/{code}/clip", status_code=201)
+def share_clip(code: str, body: ClipRequest, authorization: str | None = Header(default=None)):
+    job = job_store.get(body.job_id)
+    if not job or job.status != "done" or not job.filename:
+        raise HTTPException(404, "This clip is not ready or has expired. Trim it again to share it.")
+    source = Path(job.filename).resolve()
+    root = (Path(settings.storage_dir) / body.job_id).resolve()
+    if root not in source.parents or not source.is_file():
+        raise HTTPException(404, "Clip file not found.")
+    file_id, destination = room_store.begin_upload(code, authorization, source.stat().st_size)
+    try:
+        shutil.copyfile(source, destination)
+        room_store.finish_upload(code, file_id, destination, job.download_name or "clip.mp4", destination.stat().st_size)
+    except Exception:
+        room_store.abort_upload(code, file_id, destination)
+        raise
+    return {"file_id": file_id}
+
+
+@router.post("/rooms/{code}/files/{file_id}/ticket")
+def download_ticket(code: str, file_id: str, authorization: str | None = Header(default=None)):
+    with room_store.lock:
+        room = room_store.authorize(code, authorization)
+        if file_id not in room.files:
+            raise HTTPException(404, "File not found.")
+        expires = min(int(time.time()) + 120, int(room.expires_at))
+        signature = hmac.new(room.secret, f"{file_id}:{expires}".encode(), hashlib.sha256).hexdigest()
+        return {"download_url": f"/api/share/rooms/{room.code}/files/{file_id}/download?ticket={expires}.{signature}"}
+
+
+@router.get("/rooms/{code}/files/{file_id}/download")
+def download_shared_file(code: str, file_id: str, ticket: str = ""):
+    with room_store.lock:
+        room = room_store.room(code)
+        expires, _, signature = ticket.partition(".")
+        if not expires.isdigit() or int(expires) < time.time():
+            raise HTTPException(403, "Download link expired. Download the file again from the room.")
+        expected = hmac.new(room.secret, f"{file_id}:{expires}".encode(), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(expected, signature):
+            raise HTTPException(403, "Invalid download link.")
+        shared = room.files.get(file_id)
+        if not shared or not shared.path.is_file():
+            raise HTTPException(404, "File not found.")
+        return FileResponse(shared.path, filename=shared.name, media_type="application/octet-stream", headers={"X-Content-Type-Options": "nosniff", "Cache-Control": "no-store"})
+
+
+@router.post("/rooms/{code}/leave")
+def leave_room(code: str, authorization: str | None = Header(default=None)):
+    with room_store.lock:
+        room = room_store.authorize(code, authorization)
+        identity = digest(authorization.removeprefix("Bearer "))
+        if identity != room.host:
+            room.members.pop(identity, None)
+        else:
+            room.members[identity] = 0
+    return {"left": True}
+
+
+@router.delete("/rooms/{code}")
+def close_room(code: str, authorization: str | None = Header(default=None)):
+    with room_store.lock:
+        room = room_store.authorize(code, authorization, host_only=True)
+        room_store.rooms.pop(room.code)
+    shutil.rmtree(room_store.directory(room.code), ignore_errors=True)
+    return {"closed": True}

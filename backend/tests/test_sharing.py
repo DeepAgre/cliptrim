@@ -1,0 +1,166 @@
+import time
+from pathlib import Path
+
+import pytest
+from fastapi import HTTPException
+from fastapi.testclient import TestClient
+
+from app import sharing
+from app.main import app
+from app.jobs import job_store
+
+
+@pytest.fixture
+def client(monkeypatch, tmp_path):
+    monkeypatch.setattr(sharing, "room_store", sharing.RoomStore())
+    monkeypatch.setattr(sharing.settings, "storage_dir", str(tmp_path))
+    monkeypatch.setattr(sharing.settings, "share_max_file_bytes", 1024)
+    monkeypatch.setattr(sharing.settings, "share_max_room_bytes", 2048)
+    monkeypatch.setattr(sharing.settings, "share_max_total_bytes", 4096)
+    return TestClient(app)
+
+
+def create(client):
+    response = client.post("/api/share/rooms")
+    assert response.status_code == 201
+    return response.json()
+
+
+def auth(session):
+    return {"Authorization": f"Bearer {session['token']}"}
+
+
+def join(client, sender):
+    response = client.post("/api/share/join", json={"code": sender["code"].lower()})
+    assert response.status_code == 200
+    return response.json()
+
+
+def upload(client, session, name="document.pdf", content=b"file content"):
+    return client.post(f"/api/share/rooms/{session['code']}/files", headers=auth(session), files={"file": (name, content)})
+
+
+def ticket(client, session, file_id):
+    response = client.post(f"/api/share/rooms/{session['code']}/files/{file_id}/ticket", headers=auth(session))
+    assert response.status_code == 200
+    return response.json()["download_url"]
+
+
+@pytest.mark.parametrize("name", ["photo.jpg", "report.pdf", "document.docx", "archive.zip", "video.mp4", "no-extension"])
+def test_any_file_is_available_to_multiple_receivers(client, name):
+    sender = create(client)
+    receivers = [join(client, sender), join(client, sender)]
+    assert len(sender["code"]) == 8
+    assert sender["role"] == "sender"
+    response = upload(client, sender, name, b"same bytes for every recipient")
+    assert response.status_code == 201
+    file_id = response.json()["file_id"]
+    for receiver in receivers:
+        state = client.get(f"/api/share/rooms/{sender['code']}", headers=auth(receiver)).json()
+        assert state["online_count"] == 3
+        assert state["files"][0]["name"] == name
+        assert "token" not in state and "path" not in state["files"][0]
+        downloaded = client.get(ticket(client, receiver, file_id))
+        assert downloaded.status_code == 200
+        assert downloaded.content == b"same bytes for every recipient"
+        assert downloaded.headers["content-disposition"].startswith("attachment;")
+        assert downloaded.headers["x-content-type-options"] == "nosniff"
+
+
+def test_receiver_cannot_upload_publish_clip_or_end_room(client):
+    sender = create(client)
+    receiver = join(client, sender)
+    assert upload(client, receiver).status_code == 403
+    assert client.delete(f"/api/share/rooms/{sender['code']}", headers=auth(receiver)).status_code == 403
+
+
+def test_room_token_does_not_grant_access_to_another_room(client):
+    first, second = create(client), create(client)
+    assert client.get(f"/api/share/rooms/{second['code']}", headers=auth(first)).status_code == 403
+    assert client.get(f"/api/share/rooms/{first['code']}").status_code == 403
+    assert client.post("/api/share/join", json={"code": "ZZZZZZZZ"}).status_code == 404
+
+
+def test_tickets_are_scoped_to_one_file_and_cannot_be_forged(client):
+    sender = create(client)
+    first = upload(client, sender).json()["file_id"]
+    second = upload(client, sender, "other.txt").json()["file_id"]
+    url = ticket(client, sender, first)
+    assert client.get(url.replace(first, second)).status_code == 403
+    assert client.get(url + "bad").status_code == 403
+    assert client.get(url.split("?")[0]).status_code == 403
+
+
+def test_expired_ticket_cannot_download(client, monkeypatch):
+    sender = create(client)
+    file_id = upload(client, sender).json()["file_id"]
+    url = ticket(client, sender, file_id)
+    now = time.time()
+    monkeypatch.setattr(sharing.time, "time", lambda: now + 130)
+    assert client.get(url).status_code == 403
+
+
+def test_storage_limits_and_reservations_are_enforced(client, monkeypatch):
+    sender = create(client)
+    assert upload(client, sender, content=b"x" * 1025).status_code == 413
+    assert upload(client, sender, content=b"x" * 1024).status_code == 201
+    identity, path = sharing.room_store.begin_upload(sender["code"], auth(sender)["Authorization"], 1024)
+    assert upload(client, sender, content=b"x").status_code == 413
+    sharing.room_store.abort_upload(sender["code"], identity, path)
+    assert upload(client, sender, content=b"x").status_code == 201
+    monkeypatch.setattr(sharing.settings, "share_max_total_bytes", 1025)
+    second = create(client)
+    assert upload(client, second, content=b"x").status_code == 503
+
+
+def test_closing_room_removes_files_and_access(client):
+    sender = create(client)
+    file_id = upload(client, sender).json()["file_id"]
+    url = ticket(client, sender, file_id)
+    directory = sharing.room_store.directory(sender["code"])
+    assert directory.is_dir()
+    assert client.delete(f"/api/share/rooms/{sender['code']}", headers=auth(sender)).status_code == 200
+    assert not directory.exists()
+    assert client.get(url).status_code == 404
+    assert client.post("/api/share/join", json={"code": sender["code"]}).status_code == 404
+
+
+def test_expired_room_is_unavailable_and_cleaned(client):
+    sender = create(client)
+    upload(client, sender)
+    directory = sharing.room_store.directory(sender["code"])
+    sharing.room_store.rooms[sender["code"]].expires_at = time.time() - 1
+    assert client.get(f"/api/share/rooms/{sender['code']}", headers=auth(sender)).status_code == 404
+    sharing.room_store.cleanup()
+    assert not directory.exists()
+
+
+def test_finished_clip_is_copied_without_upload_and_survives_job_removal(client):
+    job = job_store.create("", 1, 3)
+    root = Path(sharing.settings.storage_dir) / job.job_id
+    root.mkdir()
+    source = root / "clip.mp4"
+    source.write_bytes(b"finished clip bytes")
+    job_store.update(job.job_id, status="done", filename=str(source), download_name="my-clip.mp4")
+    sender = create(client)
+    receiver = join(client, sender)
+    route = f"/api/share/rooms/{sender['code']}/clip"
+    assert client.post(route, headers=auth(receiver), json={"job_id": job.job_id}).status_code == 403
+    response = client.post(route, headers=auth(sender), json={"job_id": job.job_id})
+    assert response.status_code == 201
+    source.unlink()
+    downloaded = client.get(ticket(client, receiver, response.json()["file_id"]))
+    assert downloaded.content == b"finished clip bytes"
+    assert 'my-clip.mp4' in downloaded.headers['content-disposition']
+
+
+def test_failed_upload_does_not_exhaust_room_capacity(client):
+    sender = create(client)
+    file_id, path = sharing.room_store.begin_upload(sender["code"], auth(sender)["Authorization"], 1024)
+    path.write_bytes(b"partial")
+    with pytest.raises(HTTPException):
+        sharing.room_store.finish_upload(sender["code"], file_id, path, "incomplete.txt", 7)
+    sharing.room_store.abort_upload(sender["code"], file_id, path)
+    assert not path.exists()
+    assert not sharing.room_store.rooms[sender["code"]].pending
+    assert upload(client, sender, content=b"x" * 1024).status_code == 201

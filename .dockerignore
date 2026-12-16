@@ -1,0 +1,25 @@
+# Only build inputs may be sent to the Docker builder.
+**
+!Dockerfile
+!backend/
+!backend/app/
+!backend/app/*.py
+!backend/requirements.txt
+!frontend/
+!frontend/index.html
+!frontend/package.json
+!frontend/package-lock.json
+!frontend/postcss.config.js
+!frontend/tailwind.config.js
+!frontend/tsconfig.json
+!frontend/vite.config.ts
+!frontend/src/
+!frontend/src/ui/
+!frontend/src/**/*.ts
+!frontend/src/**/*.tsx
+!frontend/src/**/*.css
+!frontend/public/
+!frontend/public/Deep-Agre-Resume.pdf
+!frontend/public/images/
+!frontend/public/images/*.webp
+!frontend/public/images/sakura-fuji.png

@@ -1,0 +1,10 @@
+import React from 'react'
+import ReactDOM from 'react-dom/client'
+import App from './ui/App'
+import { MotionPreference } from './ui/MotionPreference'
+import './style.css'
+import './sakura.css'
+import './immersive.css'
+import './portfolio.css'
+import './scroll-story.css'
+ReactDOM.createRoot(document.getElementById('root')!).render(<React.StrictMode><MotionPreference><App /></MotionPreference></React.StrictMode>)

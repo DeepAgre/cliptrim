@@ -1,0 +1,18 @@
+services:
+  - type: web
+    name: cliptrim
+    runtime: docker
+    plan: free
+    region: singapore
+    healthCheckPath: /api/health
+    envVars:
+      - key: MAX_WORKERS
+        value: "1"
+      - key: JOB_TTL_SECONDS
+        value: "900"
+      - key: DOWNLOAD_TIMEOUT_SECONDS
+        value: "1200"
+      - key: STORAGE_DIR
+        value: /tmp/cliptrim
+      - key: MAX_UPLOAD_BYTES
+        value: "524288000"
