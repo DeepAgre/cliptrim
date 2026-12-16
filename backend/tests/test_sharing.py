@@ -1,3 +1,4 @@
+import secrets
 import time
 from pathlib import Path
 
@@ -20,8 +21,8 @@ def client(monkeypatch, tmp_path):
     return TestClient(app)
 
 
-def create(client):
-    response = client.post("/api/share/rooms")
+def create(client, browser=None):
+    response = client.post("/api/share/rooms", json={"browserId": browser or secrets.token_hex(16)})
     assert response.status_code == 201
     return response.json()
 
@@ -30,8 +31,12 @@ def auth(session):
     return {"Authorization": f"Bearer {session['token']}"}
 
 
-def join(client, sender):
-    response = client.post("/api/share/join", json={"code": sender["code"].lower()})
+def try_join(client, code, browser=None):
+    return client.post("/api/share/join", json={"code": code.lower(), "browserId": browser or secrets.token_hex(16)})
+
+
+def join(client, sender, browser=None):
+    response = try_join(client, sender["code"], browser)
     assert response.status_code == 200
     return response.json()
 
@@ -130,7 +135,74 @@ def test_room_token_does_not_grant_access_to_another_room(client):
     first, second = create(client), create(client)
     assert client.get(f"/api/share/rooms/{second['code']}", headers=auth(first)).status_code == 403
     assert client.get(f"/api/share/rooms/{first['code']}").status_code == 403
-    assert client.post("/api/share/join", json={"code": "ZZZZZZZZ"}).status_code == 404
+    assert try_join(client, "ZZZZZZZZ").status_code == 404
+
+
+def test_leaving_is_final_and_last_exit_deletes_files(client):
+    host_browser, guest_browser = secrets.token_hex(16), secrets.token_hex(16)
+    sender = create(client, host_browser)
+    code = sender["code"]
+    path = f"/api/share/rooms/{code}"
+    guest = join(client, sender, guest_browser)
+    other = join(client, sender)
+    file_id = upload(client, sender).json()["file_id"]
+    old = ticket(client, guest, file_id)
+    assert try_join(client, code, host_browser).status_code == 403
+    assert client.post(path + "/leave", headers=auth(guest)).is_success
+    assert client.get(old).status_code == 403
+    assert client.get(path, headers=auth(guest)).status_code == 403
+    assert try_join(client, code, guest_browser).status_code == 403
+    assert client.get(path, headers=auth(other)).json()["online_count"] == 2
+    assert client.post(path + "/leave", headers=auth(sender)).is_success
+    assert try_join(client, code).status_code == 404
+    assert upload(client, sender).status_code == 403
+    assert not client.get(path, headers=auth(other)).json()["sender_present"]
+    last = ticket(client, other, file_id)
+    assert client.get(last).content == b"file content"
+    assert client.post(path + "/leave", headers=auth(other)).is_success
+    assert client.get(last).status_code == 404
+    assert try_join(client, code).status_code == 404
+    assert not sharing.room_store.directory(code).exists()
+    fresh = create(client, host_browser)
+    assert fresh["code"] != code and fresh["files"] == [] and fresh["used_bytes"] == 0
+    assert join(client, fresh, guest_browser)["files"] == []
+
+
+def test_crashed_clients_expire_even_without_cleanup_worker(client, monkeypatch):
+    guest_browser = secrets.token_hex(16)
+    sender = create(client)
+    code = sender["code"]
+    guest = join(client, sender, guest_browser)
+    upload(client, sender)
+    url = f"/api/share/rooms/{code}"
+    clock = time.time()
+    monkeypatch.setattr(sharing.time, "time", lambda: clock)
+    clock += 120
+    assert client.get(url, headers=auth(sender)).is_success
+    clock += 61
+    assert client.get(url, headers=auth(guest)).status_code == 403
+    assert try_join(client, code, guest_browser).status_code == 403
+    assert client.get(url, headers=auth(sender)).json()["online_count"] == 1
+    clock += sharing.LEASE_SECONDS
+    assert try_join(client, code).status_code == 404
+    assert not sharing.room_store.directory(code).exists()
+
+
+def test_four_gibibyte_reservation(client, monkeypatch):
+    limit = 4 * 1024**3
+    for name in ("share_max_file_bytes", "share_max_room_bytes", "share_max_total_bytes"):
+        monkeypatch.setattr(sharing.settings, name, limit)
+    sender = create(client)
+    assert sender["max_file_bytes"] == sender["max_room_bytes"] == limit
+    args = sender["code"], auth(sender)["Authorization"]
+    with pytest.raises(HTTPException) as err:
+        sharing.room_store.begin_upload(*args, limit + 1)
+    assert err.value.status_code == 413
+    file_id, path = sharing.room_store.begin_upload(*args, limit)
+    with pytest.raises(HTTPException) as err:
+        sharing.room_store.begin_upload(*args, 1)
+    assert err.value.status_code == 413
+    sharing.room_store.abort_upload(sender["code"], file_id, path)
 
 
 def test_tickets_are_scoped_to_one_file_and_cannot_be_forged(client):
@@ -174,7 +246,7 @@ def test_closing_room_removes_files_and_access(client):
     assert client.delete(f"/api/share/rooms/{sender['code']}", headers=auth(sender)).status_code == 200
     assert not directory.exists()
     assert client.get(url).status_code == 404
-    assert client.post("/api/share/join", json={"code": sender["code"]}).status_code == 404
+    assert try_join(client, sender["code"]).status_code == 404
 
 
 def test_expired_room_is_unavailable_and_cleaned(client):

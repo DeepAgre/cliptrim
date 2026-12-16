@@ -1,12 +1,15 @@
 import type { RoomSession, RoomConnection, RoomStatus, JobStatus, VideoInfo } from './api'
 import { ApiError } from './apiError'
+import { browserId } from './sharingIdentity'
+import type { MultipartGrant } from './multipart'
 import { trackTransfer, type TransferPosition } from './transfer'
 
 const endpoint='/api/cliptrim'
 async function post(action:string, body:object={}, room?:RoomSession, signal?:AbortSignal){
   const headers:Record<string,string>={'Content-Type':'application/json'}
   if(room)headers.Authorization='Bearer '+room.token
-  const response=await fetch(endpoint,{method:'POST',headers,body:JSON.stringify({action,...body,...(room?{code:room.code}:{})}),signal})
+  const response=await fetch(endpoint,{method:'POST',headers,body:JSON.stringify({action,...body,...(room?{code:room.code}:{})}),signal,
+    keepalive:action==='leave'||action==='close'})
   if(!response.ok){
     const failure=await response.json().catch(()=>null)
     throw new ApiError(failure?.detail || 'The server could not complete this request. Please retry.',response.status)
@@ -33,8 +36,8 @@ async function upload(url:string,file:File,progress:(bytes:number)=>void,signal?
   })
 }
 export const hostedSharing={
-  create:()=>command<RoomConnection>('create'),
-  join:(code:string)=>command<RoomConnection>('join',undefined,{code}),
+  create:()=>command<RoomConnection>('create',undefined,{browserId:browserId()}),
+  join:(code:string)=>command<RoomConnection>('join',undefined,{code,browserId:browserId()}),
   status:(room:RoomSession)=>command<RoomStatus>('status',room),
   clip:(room:RoomSession,jobId:string)=>command<{file_id:string}>('shareClip',room,{jobId}),
   leave:(room:RoomSession)=>command('leave',room),
@@ -42,11 +45,13 @@ export const hostedSharing={
   ticket:(room:RoomSession,fileId:string)=>command<{download_url:string}>('ticket',room,{fileId}),
   downloadUrl:(url:string)=>url,
   upload:async(room:RoomSession,file:File,progress:(v:number)=>void,signal:AbortSignal,position:TransferPosition)=>{
-    const {url,receipt}=await command<{url:string;receipt:string}>('prepareFile',room,{name:file.name,size:file.size,...position})
+    const grant=await command<({url:string}|MultipartGrant)&{receipt:string}>('prepareFile',room,{name:file.name,size:file.size,...position})
+    const {receipt}=grant
     return trackTransfer(file,signal,progress,{
       report:update=>post('loaded' in update?'progress':'stopUpload',{receipt,...update},room,AbortSignal.timeout(6500)),
       send:async track=>{
-        await upload(url,file,track,signal)
+        if('url' in grant)await upload(grant.url,file,track,signal)
+        else await (await import('./multipart')).uploadParts(grant,file,track,signal)
         if(signal.aborted)throw new Error('Upload cancelled.')
         return command<{file_id:string}>('publish',room,{receipt})
       },

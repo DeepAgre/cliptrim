@@ -3,6 +3,7 @@
 import argparse
 import json
 import re
+import secrets
 import subprocess
 import tempfile
 import time
@@ -52,10 +53,10 @@ def verify_room(client, job_id, clip):
     def auth(session):
         return {"Authorization": "Bearer " + session["token"]}
 
-    sender = payload(client.post("/api/share/rooms"))
+    sender = payload(client.post("/api/share/rooms", json={"browserId": secrets.token_hex(16)}))
     path = "/api/share/rooms/" + sender["code"]
     try:
-        members = [payload(client.post("/api/share/join", json={"code": sender["code"]})) for _ in range(2)]
+        members = [payload(client.post("/api/share/join", json={"code": sender["code"], "browserId": secrets.token_hex(16)})) for _ in range(2)]
         check(len({m["token"] for m in members}) == 2, "Receiver sessions must be independent")
         check(payload(client.get(path, headers=auth(sender)))["online_count"] == 3, "Missing participant")
         file_data = bytes(range(256)) * (5 * 4096)

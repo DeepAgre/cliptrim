@@ -1,6 +1,7 @@
 """Live checks for the Vercel deployment. Only synthetic/CC0 input is used."""
 import argparse
 import json
+import secrets
 import subprocess
 import tempfile
 from pathlib import Path
@@ -18,6 +19,8 @@ def run(origin, checks):
     endpoint = "/api/cliptrim"
 
     def call(action, session=None, **kwargs):
+        if action in ("create", "join"):
+            kwargs.setdefault("browserId", secrets.token_hex(16))
         headers = {} if not session else {"Authorization": "Bearer " + session["token"]}
         if session:
             kwargs["code"] = session["code"]
@@ -75,13 +78,22 @@ def run(origin, checks):
             original = verify(job,240,True)
             print("PASS local upload and 2-second 240p MP4 with audio", flush=True)
         if "room" in checks:
-            sender = call("create")
+            host_id, guest_id = secrets.token_hex(16), secrets.token_hex(16)
+            sender = call("create", browserId=host_id)
+            code = sender["code"]
             try:
-                first = call("join", code=sender["code"])
+                first = call("join", code=code)
                 body = bytes(range(256)) * 20480
-                cancelled = call("prepareFile", sender, name="cancelled.bin", size=500*1024*1024)
+                limit = 4 * 1024**3
+                require(sender["max_file_bytes"] == sender["max_room_bytes"] == limit, "Unexpected room capacity")
+                rejected = client.post(endpoint, headers={"Authorization": "Bearer " + sender["token"]},
+                                       json={"action":"prepareFile", "code":code, "name":"oversize.bin", "size":limit+1})
+                require(rejected.status_code == 413, "Oversized file was accepted")
+                cancelled = call("prepareFile", sender, name="cancelled.bin", size=limit)
+                require("clientToken" in cancelled and "pathname" in cancelled, "Missing multipart permission")
                 before = call("status",first)["incoming"]
-                require(before["loaded"] == 0 and before["size"] == 500*1024*1024, "No large-file announcement")
+                require(before["loaded"] == 0 and before["size"] == limit, "No large-file announcement")
+                print("PASS 4 GiB upload permission, announcement and over-limit rejection",flush=True)
                 call("stopUpload",sender,receipt=cancelled["receipt"],cancelled=True)
                 require(call("status",first)["incoming"]["state"]=="cancelled","Missing cancellation")
                 grant = call("prepareFile",sender,name="example.bin",size=len(body),index=1,count=2)
@@ -89,7 +101,7 @@ def run(origin, checks):
                 half = len(body)//2
                 call("progress",sender,receipt=receipt,loaded=half)
                 call("progress",sender,receipt=receipt,loaded=10)
-                members = [first,call("join", code=sender["code"])]
+                members = [first,call("join", code=code, browserId=guest_id)]
                 require(members[0]["token"] != members[1]["token"], "Receiver tokens match")
                 for member in members:
                     state=call("status",member)
@@ -116,10 +128,24 @@ def run(origin, checks):
                         result = client.get(url)
                         require(result.status_code==200 and result.content==original_data,
                                 f"Download differs ({result.status_code}, {len(result.content)} bytes)")
+                call("leave",members[1])
+                require(client.get(url).status_code == 403, "Left participant still has a valid ticket")
+                reenter = client.post(endpoint, json={"action":"join","code":code,"browserId":guest_id})
+                require(reenter.status_code == 403, "A browser reused the same code")
+                require(call("status",first)["online_count"]==2, "Wrong count after leave")
             finally:
                 call("close",sender)
             require(client.get(url).status_code==404, "Link still works after closing the room")
             print("PASS 5 MiB file" + (" and shared clip" if job else "") + ", two receivers, identical downloads and revocation",flush=True)
+            fresh = call("create", browserId=host_id)
+            require(fresh["code"]!=code and not fresh["files"] and fresh["used_bytes"]==0, "Room was restored")
+            guest = call("join", code=fresh["code"], browserId=guest_id)
+            call("leave",fresh)
+            require(not call("status",guest)["sender_present"], "Sender did not leave")
+            call("leave",guest)
+            again = client.post(endpoint, json={"action":"join","code":fresh["code"],"browserId":secrets.token_hex(16)})
+            require(again.status_code == 404, "Last exit did not close room")
+            print("PASS new empty room, single-use entry and last-exit cleanup",flush=True)
         if "remote" in checks:
             url = "https://interactive-examples.mdn.mozilla.net/media/cc0-videos/flower.mp4"
             video = call("info",url=url)

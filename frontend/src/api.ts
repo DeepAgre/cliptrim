@@ -1,5 +1,6 @@
 import { hostedSharing, hostedInfo } from './hosted'
 import { ApiError } from './apiError'
+import { browserId } from './sharingIdentity'
 import { trackTransfer, type IncomingTransfer, type TransferPosition } from './transfer'
 export { ApiError }
 export const hosted = import.meta.env.MODE === 'hosted'
@@ -14,18 +15,18 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export type SharedFile = { id: string; name: string; size: number; created_at: number }
-export type RoomStatus = { code: string; expires_at: number; online_count: number; files: SharedFile[]; incoming?: IncomingTransfer|null; max_file_bytes: number; max_room_bytes: number; used_bytes: number }
+export type RoomStatus = { code: string; expires_at: number; online_count: number; sender_present: boolean; files: SharedFile[]; incoming?: IncomingTransfer|null; max_file_bytes: number; max_room_bytes: number; used_bytes: number }
 export type RoomSession = { code: string; token: string; role: 'sender'|'receiver' }
 export type RoomConnection = RoomStatus & RoomSession
 const roomAuth = (session: RoomSession) => ({ Authorization: `Bearer ${session.token}` })
 const roomPath = (session: RoomSession) => `/api/share/rooms/${encodeURIComponent(session.code)}`
 export const sharingApi = hosted ? hostedSharing : {
-  create: () => request<RoomConnection>('/api/share/rooms', { method: 'POST' }),
-  join: (code: string) => request<RoomConnection>('/api/share/join', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({code}) }),
+  create: () => request<RoomConnection>('/api/share/rooms', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({browserId:browserId()}) }),
+  join: (code: string) => request<RoomConnection>('/api/share/join', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({code,browserId:browserId()}) }),
   status: (session: RoomSession) => request<RoomStatus>(roomPath(session), { headers: roomAuth(session) }),
   clip: (session: RoomSession, jobId: string) => request<{file_id:string}>(`${roomPath(session)}/clip`, { method: 'POST', headers: {...roomAuth(session), 'Content-Type':'application/json'}, body: JSON.stringify({job_id:jobId}) }),
-  leave: (session: RoomSession) => request(`${roomPath(session)}/leave`, { method: 'POST', headers: roomAuth(session) }),
-  close: (session: RoomSession) => request(`${roomPath(session)}`, { method: 'DELETE', headers: roomAuth(session) }),
+  leave: (session: RoomSession) => request(`${roomPath(session)}/leave`, { method: 'POST', headers: roomAuth(session), keepalive:true }),
+  close: (session: RoomSession) => request(`${roomPath(session)}`, { method: 'DELETE', headers: roomAuth(session), keepalive:true }),
   ticket: (session: RoomSession, fileId: string) => request<{download_url:string}>(`${roomPath(session)}/files/${encodeURIComponent(fileId)}/ticket`, { method: 'POST', headers: roomAuth(session) }),
   downloadUrl: (path: string) => `${API}${path}`,
   upload: async (session: RoomSession, file: File, onProgress: (percent:number)=>void, signal: AbortSignal, position:TransferPosition) => {
