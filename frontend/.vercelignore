@@ -10,3 +10,4 @@ dist
 *.md
 artwork-notes.txt
 Dockerfile
+runtime-bin

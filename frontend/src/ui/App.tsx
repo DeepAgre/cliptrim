@@ -1,6 +1,7 @@
 import { Fragment, useEffect, useMemo, useRef, useState } from 'react'
 import { ArrowUpRight, ArrowDownToLine, Check, Clock3, Film, FolderOpen, Link2, LoaderCircle, Scissors, ShieldCheck, Share2, TriangleAlert } from 'lucide-react'
-import { api, ApiError, type JobStatus, type VideoInfo } from '../api'
+import { api, ApiError, hosted, type JobStatus, type VideoInfo } from '../api'
+import { hostedTrim } from '../hosted'
 import SceneEffects from './SceneEffects'
 import SiteNav from './SiteNav'
 import SiteSections, { PortfolioInvite } from './SiteSections'
@@ -45,7 +46,23 @@ export default function App(){
  async function fetchInfo(){setLoading(true);setError('');setVideo(null);setSelectedQuality(null);setJob(null);try{const data=await api.info(url.trim());setVideo(data);setSelectedQuality(data.default_quality);setStart('00:00:00');setEnd(format(data.duration_seconds))}catch(e){setError(e instanceof Error?e.message:'Could not load this video.')}finally{setLoading(false)}}
  function chooseMode(mode:'youtube'|'local'){if(loading)return;setSourceMode(mode);setVideo(null);setJob(null);setJobId('');setError('');setStart('00:00:00');setEnd('00:00:00');setSelectedQuality(null);if(mode==='youtube'){setLocalFile(null);setLocalPreviewUrl('')}else setUrl('')}
  function chooseLocalFile(file:File|null){if(!file)return;const allowed=['.mp4','.mov','.mkv','.webm','.m4v','.avi'];const extension=`.${file.name.split('.').pop()?.toLowerCase()||''}`;if(!allowed.includes(extension)){setError('Choose an MP4, MOV, MKV, WebM, M4V, or AVI video.');return}if(file.size>500*1024*1024){setError('This file is larger than the 500 MB upload limit.');return}setError('');setVideo(null);setJob(null);setJobId('');setLocalFile(file);const preview=URL.createObjectURL(file);setLocalPreviewUrl(preview);const media=document.createElement('video');media.preload='metadata';media.onloadedmetadata=()=>{const durationSeconds=Math.floor(media.duration),height=media.videoHeight;if(!Number.isFinite(durationSeconds)||durationSeconds<1||height<1){setError('Could not read this video. Try another file.');return}const available=[144,240,360,480,720,1080,1440,2160,4320].filter(h=>h<=height);if(!available.length||available[available.length-1]!==height)available.push(height);const data:VideoInfo={title:file.name,thumbnail:null,duration_seconds:durationSeconds,video_id:'local',max_clip_seconds:1800,available_qualities:available,default_quality:Math.max(...available)};setVideo(data);setSelectedQuality(data.default_quality);setStart('00:00:00');setEnd(format(durationSeconds))};media.onerror=()=>setError('Could not read this video. Try an MP4, MOV, MKV, WebM, M4V, or AVI file.');media.src=preview}
- async function beginTrim(){if(!video||rangeError||!quality)return;setLoading(true);setError('');try{const result=sourceMode==='local'&&localFile?await api.localTrim(localFile,start,end,quality,setUploadProgress):await api.trim(url.trim(),start,end,quality);setJobId(result.job_id);setJob({status:'queued',phase:'queued',progress:0,error_message:null,filename:null})}catch(e){setError(e instanceof Error?e.message:'Could not start trimming.')}finally{setLoading(false)}}
+ async function beginTrim(){
+  if(!video||rangeError||!quality||loading)return
+  setLoading(true);setError('');setUploadProgress(0);setJobId('')
+  try{
+   if(hosted){
+    const result=await hostedTrim(sourceMode==='local'&&localFile?localFile:url.trim(),start,end,quality,setUploadProgress,setJob)
+    setJob({status:'done',phase:'done',progress:100,error_message:null,filename:result.filename})
+    setJobId(result.job_id)
+   }else{
+    const result=sourceMode==='local'&&localFile?await api.localTrim(localFile,start,end,quality,setUploadProgress):await api.trim(url.trim(),start,end,quality)
+    setJobId(result.job_id)
+    setJob({status:'queued',phase:'queued',progress:0,error_message:null,filename:null})
+   }
+  }catch(e){
+   setJob(null);setError(e instanceof Error?e.message:'Could not start trimming.')
+  }finally{setLoading(false)}
+ }
  useEffect(()=>{
   if(!jobId||job?.status==='done'||job?.status==='error')return
   let active=true
@@ -102,6 +119,6 @@ export default function App(){
  {job?.status==='error'&&<div className="error-box" role="alert"><TriangleAlert size={18}/><span>{job.error_message||'We couldn’t trim this video.'}</span><button onClick={()=>{setJob(null);beginTrim()}}>Try again</button></div>}
  {job?.status==='done'&&<div className="done-actions"><button className="share-clip-btn" onClick={()=>{setSharingClip({id:jobId,name:job.filename||'clip.mp4'});setSharingOpen(true)}}><Share2 size={16}/> Share clip to a room</button><button className="reset-btn" onClick={trimSameVideo}>Trim another section from this video <span>→</span></button><button className="change-video-btn" onClick={reset}>Choose a different video</button></div>}
  </>}
- <div className="trust-note"><ShieldCheck size={15}/><span>Temporary processing. Files are deleted automatically.</span></div></div></div><PortfolioInvite/></section>
+ <div className="trust-note"><ShieldCheck size={15}/><span>{hosted?'Clips are available for 15 minutes. Temporary files expire automatically.':'Temporary processing. Files are deleted automatically.'}</span></div></div></div><PortfolioInvite/></section>
  <SiteSections/><FileSharing open={sharingOpen} onClose={()=>setSharingOpen(false)} clip={sharingClip} onClipShared={()=>setSharingClip(null)}/></main>
 }

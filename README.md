@@ -6,7 +6,7 @@ Link support depends on the source platform and the specific video: it must be p
 
 Use ClipTrim only for personal use with content you have the right to download. Respect copyright law and YouTube's terms.
 
-## Prerequisites
+## Local development prerequisites
 
 - Python 3.11+
 - Node.js 20+
@@ -41,9 +41,9 @@ Open <http://localhost:5173>. The API is at <http://localhost:8000>; interactive
 
 Open **File sharing** on the homepage to create a temporary room or join one with its eight-character code. The sender can select multiple files of any type; participants see new files automatically and can download independently. **Share clip to a room** appears after a trim completes and copies the finished MP4 directly into a room, without uploading it from the browser again.
 
-Rooms last one hour by default. Each room supports 50 files, 50 connected participants, files up to 500 MiB each, and 1 GiB of total files. There is a 2 GiB aggregate sharing limit per server. Only the sender can upload or end the room. Anyone with the invite code or link can join and download. Downloads use short-lived file-specific links; files are served as attachments. The sender can close the panel while files remain available until expiry. Ending a room removes access and deletes its stored files.
+Rooms last one hour by default. Each room supports 50 files, 50 connected participants, files up to 500 MiB each, and 1 GiB of total files. The self-hosted Python server limits aggregate room storage to 2 GiB. Only the sender can upload or end the room. Anyone with the invite code or link can join and download. Downloads use short-lived file-specific links; files are served as attachments. The sender can close the panel while files remain available until expiry. Ending a room removes access and deletes its stored files.
 
-For other devices to join, everyone must reach the same ClipTrim server through a network address or public deployment URL. A `localhost` or `127.0.0.1` invite only works on that device. Rooms and membership are held in memory and reset when the backend restarts; stored files are temporary. The server uses one backend worker. For multiple workers or durable sharing, use a shared room database and object storage.
+For other devices to join, everyone must reach the same ClipTrim server through a network address or public deployment URL. A `localhost` or `127.0.0.1` invite only works on that device. The local FastAPI version keeps rooms and membership in memory. A restart resets those rooms. The server uses one backend worker. For multiple workers or durable sharing, use a shared room database and object storage.
 
 | Variable | Default | Purpose |
 | --- | ---: | --- |
@@ -63,14 +63,30 @@ docker compose up --build
 
 Open <http://localhost:8080>. Docker Compose stores temporary job files in a named volume. Stop with `docker compose down` (add `-v` to remove the volume).
 
-## Vercel frontend and a separate media API
+## Production on Vercel
 
-Deploy the `frontend` directory to Vercel as a Vite project. Keep the FFmpeg worker, storage and room API on one Docker instance (see below). The browser uploads directly to that API. A Vercel Function's [request size limit](https://vercel.com/docs/functions/limitations) is smaller than many uploads.
+The [public site](https://cliptrim-ashen.vercel.app) serves the Vite frontend and a Node function in Mumbai. The function handles requests at **/api/cliptrim**. It streams progress during encoding. Jobs run inside the HTTP request, so keep the tab open. Very long or high-resolution exports can exceed the 300-second function limit or temporary storage capacity. Some platforms require verification from hosted IP addresses. Use a local file in that case.
 
-1. Link `frontend` to a Vercel Hobby project and identify its production domain.
-2. On the Docker service, set `CORS_ORIGINS` to the exact production origin, including `https://` without a trailing slash. Multiple origins use commas.
-3. Configure `VITE_API_URL` in the Vercel production environment with the public HTTPS origin of the Docker service, without `/api`. Rebuild after changes. The Vercel build checks API health and browser permissions before publishing.
-4. From the repository root, run `python scripts/smoke_deployment.py https://YOUR-PROJECT.vercel.app --api-origin https://YOUR-SERVICE.onrender.com --video-url https://interactive-examples.mdn.mozilla.net/media/cc0-videos/flower.mp4`. Test the production domain because preview domains have different origins.
+The browser uploads directly to a private Vercel Blob store using a time-limited URL for one specific file. The server validates the receipt and the stored byte count. Local trim inputs are removed after processing. Clip download links expire after 15 minutes. Shared copies are independent and stay available until the room closes or reaches one hour. The service denies access on expiry and uses a one-day Blob deletion policy for temporary data. Closing a room explicitly removes its files. Keep room codes and download links private.
+
+Room metadata lives in private storage. Conditional updates guard simultaneous joins. The participant count reflects sessions that joined and have not explicitly left. Function instances do not share rate counters. The [Hobby allowances](https://vercel.com/docs/vercel-blob/usage-and-pricing) for storage, requests, CPU, and data transfer limit how much media the site can process.
+
+### Publish an update
+
+The project root in the CLI is the **frontend** directory. Vercel uses Node 24, the Vite preset, and the build command in **frontend/vercel.json**. The hosted build packages FFmpeg, FFprobe and a checksum-verified Linux yt-dlp executable. Keep the private store connected to Production. Never copy the Blob token to a browser environment variable or commit local Vercel files.
+
+~~~bash
+cd frontend
+npm ci
+npm run typecheck
+npx vercel deploy --prod
+cd ..
+python scripts/smoke_vercel.py https://cliptrim-ashen.vercel.app
+~~~
+
+The smoke test needs the Python backend dependencies and FFmpeg tools installed. It uploads synthetic media and a 5 MiB binary, validates the downloaded MP4, compares two recipients' downloads, closes its test room and verifies link revocation. It also tests a CC0 video from MDN. The tests consume a small amount of storage and transfer quota.
+
+The following Docker and FastAPI instructions apply to the optional self-hosted version.
 
 ## Docker hosting (Render)
 
@@ -134,6 +150,6 @@ To update yt-dlp, run `backend/upgrade-ytdlp.ps1` on Windows, or `python -m pip 
 - **403 or unavailable video:** the video may be private, age-restricted, region-limited, or temporarily blocked. ClipTrim does not bypass access controls; try a public video you can access.
 - **Browser cannot reach the API:** confirm the backend is running and that `VITE_API_URL` points to its reachable address. For another frontend origin, add it to `CORS_ORIGINS`.
 
-## Implementation notes
+## FastAPI implementation notes
 
 Jobs live in a thread-safe in-memory store and run in a bounded thread pool. The backend uses yt-dlp to resolve supported public source links and their available formats, then asks ffmpeg to seek and process only the chosen time range while reporting its real media-time progress. If direct range streaming fails, it falls back to a yt-dlp download followed by an ffmpeg cut. Files and job records expire after the configured TTL. The in-memory job store is intended for a single backend process.

@@ -1,7 +1,8 @@
+import { hostedSharing, hostedInfo } from './hosted'
+import { ApiError } from './apiError'
+export { ApiError }
+export const hosted = import.meta.env.MODE === 'hosted'
 const API = (import.meta.env.VITE_API_URL ?? '').trim().replace(/\/+$/, '')
-export class ApiError extends Error {
-  constructor(message: string, public status: number) { super(message) }
-}
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   let response: Response
   try { response = await fetch(`${API}${path}`, init) } catch { throw new Error('Could not connect to ClipTrim. Check your connection and try again.') }
@@ -17,7 +18,7 @@ export type RoomSession = { code: string; token: string; role: 'sender'|'receive
 export type RoomConnection = RoomStatus & RoomSession
 const roomAuth = (session: RoomSession) => ({ Authorization: `Bearer ${session.token}` })
 const roomPath = (session: RoomSession) => `/api/share/rooms/${encodeURIComponent(session.code)}`
-export const sharingApi = {
+export const sharingApi = hosted ? hostedSharing : {
   create: () => request<RoomConnection>('/api/share/rooms', { method: 'POST' }),
   join: (code: string) => request<RoomConnection>('/api/share/join', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({code}) }),
   status: (session: RoomSession) => request<RoomStatus>(roomPath(session), { headers: roomAuth(session) }),
@@ -52,7 +53,7 @@ export type VideoInfo = { title: string; thumbnail: string | null; duration_seco
 export type Job = { job_id: string }
 export type JobStatus = { status: 'queued'|'downloading'|'processing'|'done'|'error'; phase: string; progress: number; error_message: string|null; filename: string|null }
 export const api = {
-  info: (url: string) => request<VideoInfo>('/api/info', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({url}) }),
+  info: (url: string) => hosted ? hostedInfo(url) : request<VideoInfo>('/api/info', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({url}) }),
   trim: (url: string, start: string, end: string, quality: number) => request<Job>('/api/trim', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({url,start,end,quality}) }),
   localTrim: (file: File, start: string, end: string, quality: number, onProgress: (percent: number) => void) => new Promise<Job>((resolve, reject) => {
     const xhr = new XMLHttpRequest()
@@ -74,5 +75,5 @@ export const api = {
     xhr.send(form)
   }),
   job: (id: string) => request<JobStatus>(`/api/jobs/${id}`),
-  downloadUrl: (id: string) => `${API}/api/download/${id}`,
+  downloadUrl: (id: string) => hosted ? '/api/cliptrim?clip='+encodeURIComponent(id) : `${API}/api/download/${id}`,
 }

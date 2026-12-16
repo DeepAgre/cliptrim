@@ -2,7 +2,14 @@
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "framework": "vite",
   "installCommand": "npm ci",
-  "buildCommand": "node scripts/check-api.mjs && npm run build",
+  "buildCommand": "node scripts/build-hosted.mjs && npm run build -- --mode hosted",
+  "regions": ["bom1"],
+  "functions": {
+    "api/cliptrim.mjs": {
+      "maxDuration": 300,
+      "includeFiles": "runtime-bin/**"
+    }
+  },
   "outputDirectory": "dist",
   "headers": [
     {
