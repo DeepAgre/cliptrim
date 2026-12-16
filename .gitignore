@@ -13,3 +13,4 @@ tmp/
 .github/modernize/.runtime/
 .env.*
 !.env.example
+.vercel/

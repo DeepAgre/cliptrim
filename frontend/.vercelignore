@@ -1,0 +1,12 @@
+.env
+.env.*
+.git
+.vercel
+node_modules
+dist
+.vite
+*.tsbuildinfo
+*.log
+*.md
+artwork-notes.txt
+Dockerfile

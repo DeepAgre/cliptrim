@@ -63,7 +63,16 @@ docker compose up --build
 
 Open <http://localhost:8080>. Docker Compose stores temporary job files in a named volume. Stop with `docker compose down` (add `-v` to remove the volume).
 
-## Free public hosting (Render)
+## Vercel frontend and a separate media API
+
+Deploy the `frontend` directory to Vercel as a Vite project. Keep the FFmpeg worker, storage and room API on one Docker instance (see below). The browser uploads directly to that API. A Vercel Function's [request size limit](https://vercel.com/docs/functions/limitations) is smaller than many uploads.
+
+1. Link `frontend` to a Vercel Hobby project and identify its production domain.
+2. On the Docker service, set `CORS_ORIGINS` to the exact production origin, including `https://` without a trailing slash. Multiple origins use commas.
+3. Configure `VITE_API_URL` in the Vercel production environment with the public HTTPS origin of the Docker service, without `/api`. Rebuild after changes. The Vercel build checks API health and browser permissions before publishing.
+4. From the repository root, run `python scripts/smoke_deployment.py https://YOUR-PROJECT.vercel.app --api-origin https://YOUR-SERVICE.onrender.com --video-url https://interactive-examples.mdn.mozilla.net/media/cc0-videos/flower.mp4`. Test the production domain because preview domains have different origins.
+
+## Docker hosting (Render)
 
 The root `Dockerfile` and `render.yaml` configure a single free Render web service that serves the frontend and API together. Connect the private GitHub repository using **New > Blueprint** and review that the service uses the **Free** plan. Use one instance and one Uvicorn process so all clients see the same rooms. Leave `VITE_API_URL` empty. The production image includes FFmpeg, Node, and yt-dlp. Keep personal environment files, uploads, and logs out of the repository.
 

@@ -81,17 +81,31 @@ def verify_room(client, job_id, clip):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("origin", help="ClipTrim base URL, including https://")
+    parser.add_argument("--api-origin", help="Direct API origin for a separate hosting service")
     parser.add_argument("--video-url", help="Optional public video you have permission to trim")
     args = parser.parse_args()
     times = {"start": "00:00:01", "end": "00:00:03"}
-    with httpx.Client(base_url=args.origin, timeout=120) as client, tempfile.TemporaryDirectory() as temp:
-        check(payload(client.get("/api/health"))["status"] == "ok", "API health check failed")
-        home = client.get("/")
+    origin = args.origin.rstrip("/")
+    api = (args.api_origin or origin).rstrip("/")
+    with httpx.Client(base_url=api, timeout=120, headers={"Origin": origin}) as client, tempfile.TemporaryDirectory() as temp:
+        health = client.get("/api/health")
+        check(payload(health)["status"] == "ok", "API health check failed")
+        home = client.get(origin + "/")
         script = re.search(r'src="(/assets/[^"]+\.js)"', home.text)
         check("ClipTrim" in home.text and script, "Production frontend was not served")
-        bundle = client.get(script[1])
+        bundle = client.get(origin + script[1])
         check(bundle.is_success and "/api/local/trim" in bundle.text and "/api/share/rooms" in bundle.text,
               "Missing trimmer or sharing bundle")
+        if origin != api:
+            check(api in bundle.text, "The frontend bundle points to the wrong API")
+            check(health.headers.get("access-control-allow-origin") == origin, "Missing CORS permission")
+            for path, method in [("/api/trim", "POST"), ("/api/local/trim", "POST"),
+                                 ("/api/share/rooms", "POST"), ("/api/share/rooms/TESTCODE", "DELETE")]:
+                response = client.options(path, headers={"Access-Control-Request-Method": method,
+                                                        "Access-Control-Request-Headers": "authorization,content-type"})
+                check(response.is_success and response.headers.get("access-control-allow-origin") == origin,
+                      f"Browser preflight failed for {path}")
+            print("PASS  Frontend API address and browser CORS checks", flush=True)
         print("PASS  Homepage, production JS and API health", flush=True)
         directory = Path(temp)
         source = directory / "sample.mp4"
