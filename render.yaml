@@ -6,6 +6,8 @@ services:
     region: singapore
     healthCheckPath: /api/health
     envVars:
+      - key: CORS_ORIGINS
+        value: https://cliptrim-ashen.vercel.app
       - key: MAX_WORKERS
         value: "1"
       - key: JOB_TTL_SECONDS
