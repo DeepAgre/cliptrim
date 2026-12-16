@@ -32,8 +32,8 @@ def run(origin, checks):
         require("job_id" in result, result.get("detail", "No clip returned"))
         return result
 
-    def upload(body, name, sender=None):
-        grant = call("prepareFile" if sender else "prepareVideo", sender, name=name, size=len(body))
+    def upload(body, name, sender=None, grant=None):
+        grant = grant or call("prepareFile" if sender else "prepareVideo", sender, name=name, size=len(body))
         headers = {"Origin": origin, "Access-Control-Request-Method": "PUT",
                    "Access-Control-Request-Headers": "content-type"}
         preflight = httpx.options(grant["url"], headers=headers, timeout=30)
@@ -77,10 +77,30 @@ def run(origin, checks):
         if "room" in checks:
             sender = call("create")
             try:
-                members = [call("join", code=sender["code"]) for _ in range(2)]
-                require(members[0]["token"] != members[1]["token"], "Receiver tokens match")
+                first = call("join", code=sender["code"])
                 body = bytes(range(256)) * 20480
-                receipt = upload(body, "example.bin", sender)
+                cancelled = call("prepareFile", sender, name="cancelled.bin", size=500*1024*1024)
+                before = call("status",first)["incoming"]
+                require(before["loaded"] == 0 and before["size"] == 500*1024*1024, "No large-file announcement")
+                call("stopUpload",sender,receipt=cancelled["receipt"],cancelled=True)
+                require(call("status",first)["incoming"]["state"]=="cancelled","Missing cancellation")
+                grant = call("prepareFile",sender,name="example.bin",size=len(body),index=1,count=2)
+                receipt = grant["receipt"]
+                half = len(body)//2
+                call("progress",sender,receipt=receipt,loaded=half)
+                call("progress",sender,receipt=receipt,loaded=10)
+                members = [first,call("join", code=sender["code"])]
+                require(members[0]["token"] != members[1]["token"], "Receiver tokens match")
+                for member in members:
+                    state=call("status",member)
+                    incoming=state["incoming"]
+                    require(incoming["loaded"]==half and incoming["count"]==2 and not state["files"],
+                            "Mid-upload progress was lost or a partial file was listed")
+                upload(body, "example.bin", sender, grant)
+                call("progress",sender,receipt=receipt,loaded=len(body))
+                state=call("status",first)
+                require(state["incoming"]["loaded"]==len(body) and not state["files"],"Published before verification")
+                print("PASS cancellation, progress, late join and finalizing",flush=True)
                 saved = call("publish",sender,receipt=receipt)
                 expected = {saved["file_id"]:body}
                 if job:
@@ -88,6 +108,7 @@ def run(origin, checks):
                     expected[shared["file_id"]] = original
                 for receiver in members:
                     status = call("status",receiver)
+                    require(not status.get("incoming"), "Stale pending upload")
                     require(status["online_count"]==3, "Wrong participant count")
                     require({f["id"] for f in status["files"]}==set(expected), "Room contents differ")
                     for key, original_data in expected.items():

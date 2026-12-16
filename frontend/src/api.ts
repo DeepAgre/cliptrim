@@ -1,5 +1,6 @@
 import { hostedSharing, hostedInfo } from './hosted'
 import { ApiError } from './apiError'
+import { trackTransfer, type IncomingTransfer, type TransferPosition } from './transfer'
 export { ApiError }
 export const hosted = import.meta.env.MODE === 'hosted'
 const API = (import.meta.env.VITE_API_URL ?? '').trim().replace(/\/+$/, '')
@@ -13,7 +14,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export type SharedFile = { id: string; name: string; size: number; created_at: number }
-export type RoomStatus = { code: string; expires_at: number; online_count: number; files: SharedFile[]; max_file_bytes: number; max_room_bytes: number; used_bytes: number }
+export type RoomStatus = { code: string; expires_at: number; online_count: number; files: SharedFile[]; incoming?: IncomingTransfer|null; max_file_bytes: number; max_room_bytes: number; used_bytes: number }
 export type RoomSession = { code: string; token: string; role: 'sender'|'receiver' }
 export type RoomConnection = RoomStatus & RoomSession
 const roomAuth = (session: RoomSession) => ({ Authorization: `Bearer ${session.token}` })
@@ -27,7 +28,14 @@ export const sharingApi = hosted ? hostedSharing : {
   close: (session: RoomSession) => request(`${roomPath(session)}`, { method: 'DELETE', headers: roomAuth(session) }),
   ticket: (session: RoomSession, fileId: string) => request<{download_url:string}>(`${roomPath(session)}/files/${encodeURIComponent(fileId)}/ticket`, { method: 'POST', headers: roomAuth(session) }),
   downloadUrl: (path: string) => `${API}${path}`,
-  upload: (session: RoomSession, file: File, onProgress: (percent:number)=>void, signal: AbortSignal) => new Promise<{file_id:string}>((resolve,reject) => {
+  upload: async (session: RoomSession, file: File, onProgress: (percent:number)=>void, signal: AbortSignal, position:TransferPosition) => {
+    const url=roomPath(session)+'/transfers'
+    const headers={...roomAuth(session),'Content-Type':'application/json'}
+    const {receipt}=await request<{receipt:string}>(url,{method:'POST',headers,
+      body:JSON.stringify({name:file.name,size:file.size,...position})})
+    return trackTransfer(file,signal,onProgress,{
+      report:update=>request(url+'/update',{method:'POST',headers,body:JSON.stringify({receipt,...update}),signal:AbortSignal.timeout(6000)}),
+      send:progress=>new Promise<{file_id:string}>((resolve,reject) => {
     const xhr = new XMLHttpRequest()
     const abort = () => xhr.abort()
     const finish = () => signal.removeEventListener('abort',abort)
@@ -35,7 +43,7 @@ export const sharingApi = hosted ? hostedSharing : {
     xhr.open('POST', `${API}${roomPath(session)}/files`)
     xhr.setRequestHeader('Authorization', `Bearer ${session.token}`)
     signal.addEventListener('abort',abort,{once:true})
-    xhr.upload.onprogress = event => { if(event.lengthComputable) onProgress(Math.round(event.loaded/event.total*100)) }
+    xhr.upload.onprogress = event => { if(event.lengthComputable) progress(Math.floor(file.size*event.loaded/event.total)) }
     xhr.onerror = () => { finish(); reject(new Error('Upload interrupted. Check your connection and retry.')) }
     xhr.onabort = () => { finish(); reject(new Error('Upload cancelled.')) }
     xhr.onload = () => {
@@ -46,8 +54,10 @@ export const sharingApi = hosted ? hostedSharing : {
       else if(!body.file_id) reject(new Error('The server did not confirm this upload. Please retry.'))
       else resolve({file_id:body.file_id})
     }
-    const form = new FormData(); form.append('file',file); xhr.send(form)
-  }),
+    const form = new FormData(); form.append('transfer_id',receipt); form.append('file',file); xhr.send(form)
+      })
+    })
+  },
 }
 export type VideoInfo = { title: string; thumbnail: string | null; duration_seconds: number; video_id: string; max_clip_seconds: number; available_qualities: number[]; default_quality: number | null }
 export type Job = { job_id: string }

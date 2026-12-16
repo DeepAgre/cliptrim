@@ -74,6 +74,58 @@ def test_receiver_cannot_upload_publish_clip_or_end_room(client):
     assert client.delete(f"/api/share/rooms/{sender['code']}", headers=auth(receiver)).status_code == 403
 
 
+def test_transfer_progress_and_publication(client):
+    sender = create(client)
+    receiver = join(client, sender)
+    room = f"/api/share/rooms/{sender['code']}"
+    start = room + "/transfers"
+    update = start + "/update"
+    meta = {"name": "holiday.mp4", "size": 10, "index": 2, "count": 3}
+    assert client.post(start, headers=auth(receiver), json=meta).status_code == 403
+    receipt = client.post(start, headers=auth(sender), json=meta).json()["receipt"]
+    msg = {"receipt": receipt, "loaded": 6}
+    assert client.post(update, headers=auth(receiver), json=msg).status_code == 403
+    assert client.post(update, headers=auth(sender), json={**msg, "loaded": 11}).status_code == 422
+    for n in [6, 4]:
+        assert client.post(update, headers=auth(sender), json={**msg, "loaded": n}).status_code == 200
+    incoming = join(client, sender)["incoming"]
+    assert incoming["loaded"] == 6
+    assert incoming["name"] == "holiday.mp4" and incoming["index"] == 2
+    assert client.get(room, headers=auth(receiver)).json()["files"] == []
+    client.post(update, headers=auth(sender), json={**msg, "loaded": 10})
+    assert client.get(room, headers=auth(receiver)).json()["files"] == []
+    result = client.post(room + "/files", headers=auth(sender), data={"transfer_id": receipt},
+                         files={"file": ("holiday.mp4", b"0123456789")})
+    assert result.status_code == 201
+    client.post(update, headers=auth(sender), json=msg)
+    state = client.get(room, headers=auth(receiver)).json()
+    assert state["incoming"] is None
+    assert state["files"][0]["id"] == result.json()["file_id"]
+
+
+@pytest.mark.parametrize("cancelled,expected", [(True, "cancelled"), (False, "failed")])
+def test_transfer_interruptions(client, cancelled, expected):
+    sender = create(client)
+    receiver = join(client, sender)
+    room = f"/api/share/rooms/{sender['code']}"
+    start = room + "/transfers"
+    meta = {"name": "test.bin", "size": 10}
+    receipt = client.post(start, headers=auth(sender), json=meta).json()["receipt"]
+    item = sharing.room_store.room(sender["code"]).incoming
+    for seconds, state in [(50, "stalled"), (130, "interrupted")]:
+        item["updated_at"] = time.time() - seconds
+        assert client.get(room, headers=auth(receiver)).json()["incoming"]["state"] == state
+    update = start + "/update"
+    client.post(update, headers=auth(sender), json={"receipt": receipt, "loaded": 6})
+    assert client.get(room, headers=auth(receiver)).json()["incoming"]["state"] == "uploading"
+    client.post(update, headers=auth(sender), json={"receipt": receipt, "cancelled": cancelled})
+    client.post(update, headers=auth(sender), json={"receipt": receipt, "loaded": 8})
+    assert client.get(room, headers=auth(receiver)).json()["incoming"]["state"] == expected
+    client.post(start, headers=auth(sender), json=meta)
+    client.post(update, headers=auth(sender), json={"receipt": receipt, "cancelled": True})
+    assert client.get(room, headers=auth(receiver)).json()["incoming"]["state"] == "uploading"
+
+
 def test_room_token_does_not_grant_access_to_another_room(client):
     first, second = create(client), create(client)
     assert client.get(f"/api/share/rooms/{second['code']}", headers=auth(first)).status_code == 403

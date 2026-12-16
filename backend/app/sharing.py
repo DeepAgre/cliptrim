@@ -10,7 +10,7 @@ import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from fastapi import APIRouter, File, Header, HTTPException, Request, UploadFile
+from fastapi import APIRouter, File, Form, Header, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
@@ -45,6 +45,7 @@ class Room:
     members: dict[str, float] = field(default_factory=dict)
     files: dict[str, SharedFile] = field(default_factory=dict)
     pending: dict[str, int] = field(default_factory=dict)
+    incoming: dict | None = None
 
 
 class RoomStore:
@@ -87,7 +88,17 @@ class RoomStore:
 
     def snapshot(self, room: Room) -> dict:
         now = time.time()
+        incoming = room.incoming.copy() if room.incoming else None
+        if incoming:
+            age = now - incoming["updated_at"]
+            if age > (300 if incoming["state"] in ("uploading", "copying") else 45):
+                incoming = None
+            elif incoming["state"] == "copying" and age > 120:
+                incoming["state"] = "interrupted"
+            elif incoming["state"] == "uploading" and age > 35:
+                incoming["state"] = "interrupted" if age > 120 else "stalled"
         return {
+            "incoming": incoming,
             "code": room.code, "expires_at": room.expires_at,
             "online_count": sum(now - seen < 30 for seen in room.members.values()),
             "files": [{"id": f.id, "name": f.name, "size": f.size, "created_at": f.created_at} for f in room.files.values()],
@@ -138,11 +149,15 @@ class RoomStore:
             room.pending[file_id] = size
             return file_id, directory / file_id
 
-    def finish_upload(self, code: str, file_id: str, path: Path, name: str, size: int):
+    def finish_upload(self, code: str, file_id: str, path: Path, name: str, size: int, transfer_id: str | None = None):
         with self.lock:
             room = self.room(code)
             if room.pending.get(file_id) != size:
                 raise HTTPException(400, "The file upload was incomplete. Please retry.")
+            if room.incoming and room.incoming["id"] == transfer_id:
+                if room.incoming["state"] not in ("uploading", "copying") or room.incoming["size"] != size:
+                    raise HTTPException(409, "The upload was cancelled or changed.")
+                room.incoming = None
             room.pending.pop(file_id)
             safe_name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name or "file").strip(" .")[:180] or "file"
             room.files[file_id] = SharedFile(file_id, safe_name, size, time.time(), path)
@@ -200,8 +215,48 @@ def room_status(code: str, authorization: str | None = Header(default=None)):
         return room_store.snapshot(room_store.authorize(code, authorization))
 
 
+class TransferStart(BaseModel):
+    name: str = Field(min_length=1, max_length=512)
+    size: int = Field(gt=0)
+    index: int = Field(default=1, ge=1, le=50)
+    count: int = Field(default=1, ge=1, le=50)
+
+
+class TransferUpdate(BaseModel):
+    receipt: str = Field(pattern=r"^[0-9a-f]{32}$")
+    loaded: int | None = Field(default=None, ge=0)
+    cancelled: bool | None = None
+
+
+@router.post("/rooms/{code}/transfers")
+def start_transfer(code: str, body: TransferStart, authorization: str | None = Header(default=None)):
+    with room_store.lock:
+        room = room_store.authorize(code, authorization, host_only=True)
+        if body.size > settings.share_max_file_bytes or body.index > body.count:
+            raise HTTPException(422, "Invalid file size or position.")
+        transfer_id = uuid.uuid4().hex
+        room.incoming = {**body.model_dump(), "id": transfer_id, "loaded": 0,
+                         "state": "uploading", "updated_at": time.time()}
+        return {"receipt": transfer_id}
+
+
+@router.post("/rooms/{code}/transfers/update")
+def update_transfer(code: str, body: TransferUpdate, authorization: str | None = Header(default=None)):
+    with room_store.lock:
+        item = room_store.authorize(code, authorization, host_only=True).incoming
+        if item and item["id"] == body.receipt and item["state"] == "uploading":
+            if body.cancelled is not None:
+                item.update(state="cancelled" if body.cancelled else "failed", updated_at=time.time())
+            elif body.loaded is None or body.loaded > item["size"]:
+                raise HTTPException(422, "Invalid uploaded byte count.")
+            elif body.loaded > item["loaded"]:
+                item.update(loaded=body.loaded, updated_at=time.time())
+        return {"ok": True}
+
+
 @router.post("/rooms/{code}/files", status_code=201)
-def upload_file(code: str, file: UploadFile = File(...), authorization: str | None = Header(default=None)):
+def upload_file(code: str, file: UploadFile = File(...), authorization: str | None = Header(default=None),
+                transfer_id: str | None = Form(default=None)):
     file_id, destination = None, None
     try:
         if file.size is None:
@@ -214,7 +269,7 @@ def upload_file(code: str, file: UploadFile = File(...), authorization: str | No
                 if copied > file.size:
                     raise HTTPException(400, "The upload size changed. Please retry.")
                 output.write(chunk)
-        room_store.finish_upload(code, file_id, destination, file.filename or "file", copied)
+        room_store.finish_upload(code, file_id, destination, file.filename or "file", copied, transfer_id)
         return {"file_id": file_id}
     except Exception:
         if file_id and destination:
@@ -237,11 +292,21 @@ def share_clip(code: str, body: ClipRequest, authorization: str | None = Header(
     root = (Path(settings.storage_dir) / body.job_id).resolve()
     if root not in source.parents or not source.is_file():
         raise HTTPException(404, "Clip file not found.")
-    file_id, destination = room_store.begin_upload(code, authorization, source.stat().st_size)
+    size = source.stat().st_size
+    name = job.download_name or "clip.mp4"
+    file_id, destination = room_store.begin_upload(code, authorization, size)
     try:
+        with room_store.lock:
+            room = room_store.room(code)
+            room.incoming = {"id": file_id, "name": name, "size": size, "loaded": 0,
+                             "index": 1, "count": 1, "state": "copying", "updated_at": time.time()}
         shutil.copyfile(source, destination)
-        room_store.finish_upload(code, file_id, destination, job.download_name or "clip.mp4", destination.stat().st_size)
+        room_store.finish_upload(code, file_id, destination, name, destination.stat().st_size, file_id)
     except Exception:
+        with room_store.lock:
+            room = room_store.rooms.get(code.upper())
+            if room and room.incoming and room.incoming["id"] == file_id:
+                room.incoming.update(state="failed", updated_at=time.time())
         room_store.abort_upload(code, file_id, destination)
         raise
     return {"file_id": file_id}

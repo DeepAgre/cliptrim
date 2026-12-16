@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { ArrowDownToLine, ArrowRight, Check, Copy, File, FileText, Image, LoaderCircle, Share2, Upload, Users, Video, X } from 'lucide-react'
 import { ApiError, hosted, sharingApi, type RoomConnection, type RoomSession, type RoomStatus } from '../api'
+import type { IncomingTransfer } from '../transfer'
 import '../sharing.css'
 
 export type ShareableClip = { id: string; name: string }
@@ -26,6 +27,44 @@ function FileIcon({name}:{name:string}) {
  return <File size={21}/>
 }
 
+function IncomingFile({file}:{file:IncomingTransfer}) {
+ const percent=Math.floor(100*file.loaded/file.size)
+ const copying=file.state==='copying'
+ const working=file.state==='uploading'||copying
+ const finalizing=working&&file.loaded===file.size
+ const label={
+  uploading:finalizing?'Finalizing upload':'Sender uploading',
+  copying:'Sharing a trimmed clip',
+  stalled:'Waiting for the sender’s connection',
+  interrupted:'Upload interrupted',
+  cancelled:'Sender cancelled the upload',
+  failed:'Upload failed',
+ }[file.state]
+ const hint=copying?'Copying '+sizeLabel(file.size)+' into the room…':working
+  ? finalizing?'Checking the file before download…':'Download will be available when the upload finishes.'
+  :file.state==='stalled'?'Progress has paused. Updates will resume automatically.':'The file wasn’t shared. The sender can try again.'
+ return <section className="incoming-file" data-state={file.state} aria-label="Incoming file">
+  <div className="incoming-heading">
+   <span className="sharing-file-icon"><FileIcon name={file.name}/></span>
+   <div className="incoming-identity">
+    <span role="status">{working&&<LoaderCircle className="spin" size={14} aria-hidden="true"/>}{label}
+     {file.count>1&&<span> · File {file.index} of {file.count}</span>}
+    </span>
+    <b title={file.name}>{file.name}</b>
+   </div>
+   {(!copying&&working||file.state==='stalled')&&<strong>{percent}%</strong>}
+  </div>
+  {(!copying&&working||file.state==='stalled')&&<>
+   <div className="incoming-track" role="progressbar" aria-label={'Upload of '+file.name}
+    aria-valuemin={0} aria-valuemax={file.size} aria-valuenow={file.loaded} aria-valuetext={percent+'% uploaded'}>
+    <span style={{transform:'scaleX('+file.loaded/file.size+')'}}/>
+   </div>
+   <div className="incoming-bytes">{sizeLabel(file.loaded)} of {sizeLabel(file.size)} uploaded</div>
+  </>}
+  <p>{hint}</p>
+ </section>
+}
+
 export default function FileSharing({open,onClose,clip,onClipShared}:{open:boolean;onClose:()=>void;clip:ShareableClip|null;onClipShared:()=>void}) {
  const dialogRef=useRef<HTMLDialogElement>(null)
  const inputRef=useRef<HTMLInputElement>(null)
@@ -37,6 +76,7 @@ export default function FileSharing({open,onClose,clip,onClipShared}:{open:boole
  const [upload,setUpload]=useState<{name:string;index:number;count:number;percent:number}|null>(null)
  const [downloading,setDownloading]=useState(''),[dragging,setDragging]=useState(false)
  const [copyText,setCopyText]=useState<string|null>(null)
+ const [reconnecting,setReconnecting]=useState(false)
  const sender=session?.role==='sender'
  const locked=!!busy||!!upload
 
@@ -53,25 +93,51 @@ export default function FileSharing({open,onClose,clip,onClipShared}:{open:boole
   else if(!open && dialog?.open) dialog.close()
  },[open])
  useEffect(()=>{
-  if(!session||(!open&&!upload)) return
-  let active=true, timer:ReturnType<typeof setTimeout>
+  if(!session||!open)return
+  let active=true, polling=false, timer:ReturnType<typeof setTimeout>
+  setReconnecting(false)
   const poll=async()=>{
+   clearTimeout(timer)
+   if(!active||polling||document.hidden)return
+   polling=true
+   let delay=hosted?(session.role==='sender'?10000:5000):2500
    try {
-    if(!document.hidden) {
-     const state=await sharingApi.status(session)
-     if(active) setRoom(state)
+    const state=await sharingApi.status(session)
+    if(active) {
+     setReconnecting(false)
+     setRoom(previous=>{
+      const current=state.incoming, last=previous?.incoming
+      // A different function instance may briefly see an older cached count.
+      // Never rewind a transfer or obscure its cancellation or publication.
+      if(current&&last&&current.id===last.id&&current.loaded<last.loaded&&
+         current.state!=='cancelled'&&current.state!=='failed'){
+       const age=Date.now()/1000-last.updated_at
+       return {...state,incoming:{...current,loaded:last.loaded,updated_at:last.updated_at,
+        state:age>120?'interrupted':age>35?'stalled':'uploading'}}
+      }
+      return state
+     })
+     if(session.role==='receiver'&&state.incoming&&['uploading','copying'].includes(state.incoming.state))delay=2000
     }
    } catch(e) {
     if(active) {
-     setError(message(e))
-     if(e instanceof ApiError && (e.status===404||e.status===403)) { remember(null); setRoom(null); return }
+     if(e instanceof ApiError && (e.status===404||e.status===403)) {
+      setError(message(e));remember(null);setRoom(null);setReconnecting(false);return
+     }
+     setReconnecting(true)
     }
-   }
-   if(active) timer=setTimeout(poll,hosted?10000:2500)
+   } finally {polling=false}
+   if(active&&!document.hidden)timer=setTimeout(poll,delay)
   }
+  document.addEventListener('visibilitychange',poll)
+  window.addEventListener('online',poll)
   void poll()
-  return()=>{active=false;clearTimeout(timer)}
- },[session,open,!!upload])
+  return()=>{
+   active=false;clearTimeout(timer)
+   document.removeEventListener('visibilitychange',poll)
+   window.removeEventListener('online',poll)
+  }
+ },[session,open])
  useEffect(()=>()=>abortRef.current?.abort(),[])
 
  async function create() {
@@ -98,6 +164,7 @@ export default function FileSharing({open,onClose,clip,onClipShared}:{open:boole
  }
  async function sendFiles(files:File[]) {
   if(!session||!room||!sender||locked||!files.length)return
+  if(files.some(file=>!file.size)) { setError('Choose files that are not empty.');return }
   if(files.some(file=>file.size>room.max_file_bytes)) { setError(`Each file can be up to ${sizeLabel(room.max_file_bytes)}.`);return }
   if(files.reduce((total,file)=>total+file.size,room.used_bytes)>room.max_room_bytes) { setError('These files exceed this room’s storage limit. Select fewer files.');return }
   if(room.files.length+files.length>50) { setError('A room can contain up to 50 files. Select fewer files.');return }
@@ -107,7 +174,7 @@ export default function FileSharing({open,onClose,clip,onClipShared}:{open:boole
   try {
    for(let i=0;i<files.length;i++) {
     setUpload({name:files[i].name,index:i+1,count:files.length,percent:0})
-    await sharingApi.upload(session,files[i],percent=>setUpload({name:files[i].name,index:i+1,count:files.length,percent}),controller.signal)
+    await sharingApi.upload(session,files[i],percent=>setUpload({name:files[i].name,index:i+1,count:files.length,percent}),controller.signal,{index:i+1,count:files.length})
     sent++;await refresh(session)
    }
    setNotice(`${sent} ${sent===1?'file is':'files are'} available to everyone in the room.`)
@@ -145,9 +212,11 @@ export default function FileSharing({open,onClose,clip,onClipShared}:{open:boole
    {sender?<>
     {clip&&<div className="sharing-clip-prompt"><Video size={21}/><div><b>Share your trimmed clip</b><span>{clip.name}</span></div><button className="sharing-primary" disabled={locked} onClick={sendClip}>{busy==='clip'?<LoaderCircle className="spin" size={16}/>:<Share2 size={16}/>} Send clip</button></div>}
     <div className={`sharing-dropzone ${dragging?'is-dragging':''}`} onDragOver={e=>{e.preventDefault();setDragging(true)}} onDragLeave={()=>setDragging(false)} onDrop={e=>{e.preventDefault();setDragging(false);void sendFiles(Array.from(e.dataTransfer.files))}}><Upload size={24}/><b>Add files for everyone in the room</b><p>Drag files here or choose them from your device.</p><button className="sharing-secondary" disabled={locked} onClick={()=>inputRef.current?.click()}>Choose files</button><input ref={inputRef} type="file" multiple className="sr-only" aria-label="Choose files to share" disabled={locked} onChange={e=>{const input=e.currentTarget;void sendFiles(Array.from(input.files||[])).finally(()=>{input.value=''})}}/><small>{sizeLabel(room.max_file_bytes)} per file · {sizeLabel(room.used_bytes)} of {sizeLabel(room.max_room_bytes)} used</small></div>
-   </>:<div className="sharing-receiver-note"><Users size={17}/><span>You’re receiving files. New uploads appear below automatically.</span></div>}
-   {upload&&<div className="sharing-upload" role="status"><div><LoaderCircle className="spin" size={17}/><span>Uploading {upload.index} of {upload.count}: <b>{upload.name}</b></span><strong>{upload.percent}%</strong><button onClick={()=>abortRef.current?.abort()} aria-label="Cancel file upload"><X size={16}/></button></div><progress max={100} value={upload.percent}/></div>}
-   <section className="sharing-files" aria-labelledby="shared-files-title"><div className="sharing-files-title"><h3 id="shared-files-title">Shared files <span>{room.files.length}</span></h3><span>{sender?'Available to every participant':'Choose a file to download'}</span></div>{room.files.length?<ul>{room.files.map(file=><li key={file.id}><span className="sharing-file-icon"><FileIcon name={file.name}/></span><div><b title={file.name}>{file.name}</b><small>{sizeLabel(file.size)}</small></div><button className="sharing-download" aria-label={`Download ${file.name}`} disabled={downloading===file.id} onClick={()=>download(file.id)}>{downloading===file.id?<LoaderCircle className="spin" size={17}/>:<ArrowDownToLine size={17}/>}<span>Download</span></button></li>)}</ul>:<div className="sharing-empty"><File size={25}/><p>{sender?'Files you upload will appear here.':'Waiting for the sender to add files…'}</p></div>}</section>
+   </>:room.incoming?<IncomingFile file={room.incoming}/>:room.files.length>0?
+    <div className="sharing-receiver-note" role="status"><Check size={17}/><span>{room.files.length===1?'Your file is ready to download.':room.files.length+' files are ready to download.'}</span></div>:null}
+   {reconnecting&&<div className="sharing-receiver-note" role="status"><LoaderCircle className="spin" size={16}/>Reconnecting to the room…</div>}
+   {upload&&<div className="sharing-upload" role="status"><div><LoaderCircle className="spin" size={17}/><span>{upload.percent===100?'Finalizing':'Uploading'} {upload.index} of {upload.count}: <b>{upload.name}</b></span><strong>{upload.percent}%</strong><button disabled={upload.percent===100} onClick={()=>abortRef.current?.abort()} aria-label="Cancel file upload"><X size={16}/></button></div><progress max={100} value={upload.percent}/></div>}
+   {(sender||!room.incoming||room.files.length>0)&&<section className="sharing-files" aria-labelledby="shared-files-title"><div className="sharing-files-title"><h3 id="shared-files-title">Shared files <span>{room.files.length}</span></h3><span>{sender?'Available to every participant':room.files.length?'Choose a file to download':''}</span></div>{room.files.length?<ul>{room.files.map(file=><li key={file.id}><span className="sharing-file-icon"><FileIcon name={file.name}/></span><div><b title={file.name}>{file.name}</b><small>{sizeLabel(file.size)}</small></div><button className="sharing-download" aria-label={`Download ${file.name}`} disabled={downloading===file.id} onClick={()=>download(file.id)}>{downloading===file.id?<LoaderCircle className="spin" size={17}/>:<ArrowDownToLine size={17}/>}<span>Download</span></button></li>)}</ul>:<div className="sharing-empty"><File size={25}/><p>{sender?'Files you upload will appear here.':'Waiting for the sender. Upload progress will appear here.'}</p></div>}</section>}
    <div className="sharing-room-footer"><p>Anyone with the code or invite link can join. Download before {expires}. The sender can close the room earlier.</p>{sender?<button disabled={locked} onClick={()=>setConfirmEnd(true)}>End room</button>:<button disabled={locked} onClick={()=>leave()}>Leave room</button>}</div>
    {confirmEnd&&<div className="sharing-end-confirm"><p>End this room and remove its shared files? Participants will lose access.</p><button className="sharing-secondary" disabled={locked} onClick={()=>setConfirmEnd(false)}>Keep room</button><button className="sharing-danger" disabled={locked} onClick={()=>leave(true)}>End room & remove files</button></div>}
   </>}

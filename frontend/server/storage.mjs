@@ -2,6 +2,7 @@ import { createHmac, randomBytes, randomInt, randomUUID, timingSafeEqual } from 
 import { Readable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { get, put, head, copy, del, issueSignedToken, presignUrl, BlobPreconditionFailedError } from '@vercel/blob'
+import { getCache } from '@vercel/functions'
 
 const maxFile = 500 * 1024 ** 2
 const maxRoom = 1024 ** 3
@@ -43,6 +44,44 @@ function snapshot(room) {
   return {code:room.code,expires_at:room.expires_at,files,online_count:room.members.length+1,
     max_file_bytes:maxFile,max_room_bytes:maxRoom,used_bytes:files.reduce((s,f)=>s+f.size,0)}
 }
+// Persist a checkpoint at most once per quarter of the upload. The cache handles
+// intermediate counts without rewriting the room for every progress event.
+const progressCache=()=>getCache({namespace:'cliptrim-uploads'})
+async function roomView(room) {
+  const result=snapshot(room)
+  const item=room.incoming
+  if(!item)return result
+  let current=item
+  if(item.state==='uploading'){
+    try{
+      const update=await progressCache().get(item.id)
+      if(update && update.loaded>=item.loaded)current={...item,...update}
+    }catch{ /* The initial upload notice still works during cache outages. */ }
+  }
+  const age=Math.max(0,now()-current.updated_at)
+  if(age>(['uploading','copying'].includes(current.state)?300:45))return result
+  if(current.state==='copying'&&age>120)current={...current,state:'interrupted'}
+  if(current.state==='uploading' && age>35)current={...current,state:age>120?'interrupted':'stalled'}
+  return {...result,incoming:current}
+}
+function uploadGrant(data,code,auth) {
+  const grant=decode(data.receipt,'upload')
+  if(!auth || !grant.code || grant.code!==code || grant.sender!==mac(auth))fail(403,'Only the sender can update this transfer.')
+  return grant
+}
+async function progress(data,code,auth){
+  const grant=uploadGrant(data,code,auth)
+  const loaded=data.loaded
+  if(!Number.isSafeInteger(loaded)||loaded<0||loaded>grant.size)fail(400,'Invalid byte count.')
+  const quarter=Math.floor(4*loaded/grant.size)
+  try {
+    const cache=progressCache()
+    const last=await cache.get(grant.id)
+    if(!last||loaded>last.loaded)await cache.set(grant.id,{loaded,updated_at:now()},{ttl:3600})
+    if(quarter<1||quarter<=Math.floor(4*(last?.loaded||0)/grant.size))return null
+  }catch{ /* Keep checkpointing even if the cache is unavailable. */ }
+  return {id:grant.id,loaded,quarter}
+}
 function checkSize(room,size) {
   if (!Number.isSafeInteger(size) || size<1 || size>maxFile) fail(413,'Choose a nonempty file up to 500 MB.')
   if (room && (room.files.length>=50 || snapshot(room).used_bytes+size>maxRoom))
@@ -58,12 +97,12 @@ async function prepare(data, room) {
   checkSize(room,data.size)
   const id = uid()
   const path = (room ? 'files/' + room.code + '/' : 'inputs/') + id
-  const validUntil = Math.min(Date.now()+900000,room ? room.expires_at*1000 : Infinity)
+  const validUntil = room ? room.expires_at*1000 : Date.now()+900000
   const options = {pathname:path,validUntil,maximumSizeInBytes:data.size,allowedContentTypes:['application/octet-stream']}
   const delegation = await issueSignedToken({...options,operations:['put']})
   const upload = await presignUrl(delegation,{...options,operation:'put',access:'private',ttlDays:1,addRandomSuffix:false})
   return {url:upload.presignedUrl,receipt:sign({kind:'upload',id,path,name:nameOf(data.name),size:data.size,
-    code:room?.code || null,until:Math.floor(validUntil/1000)})}
+    sender:room?.host,code:room?.code || null,until:Math.floor(validUntil/1000)})}
 }
 export async function checkUpload(receipt, code=null) {
   const file = decode(receipt,'upload')
@@ -105,7 +144,11 @@ export async function sharing(data,auth) {
     return {...snapshot(room),token,role:'sender'}
   }
   const code=String(data.code||'').toUpperCase()
-  let pending
+  let pending, grant, checkpoint, copying
+  if(data.action==='progress'){
+    checkpoint=await progress(data,code,auth)
+    if(!checkpoint)return {ok:true}
+  }
   try {
     for(let tries=0;tries<5;tries++){
       const {room,etag}=await load(code)
@@ -114,18 +157,38 @@ export async function sharing(data,auth) {
       if (action==='join'){
         if(room.members.length>=49) fail(409,'This room is full.')
         room.members.push(mac(token))
-        result={...snapshot(room),token,role:'receiver'}
+        result={token,role:'receiver'}
       }else{
         const member=authorize(room,auth,!['status','ticket','leave'].includes(action))
-        if(action==='status')return snapshot(room)
-        if(action==='prepareFile')return prepare(data,room)
+        if(action==='status')return roomView(room)
         if(action==='ticket'){
           const file=room.files.find(f=>f.id===data.fileId)
           if(!file)fail(404,'File not found.')
           const value=sign({...file,code,kind:'download',until:Math.min(now()+120,room.expires_at)})
           return {download_url:'/api/cliptrim?ticket='+value}
         }
-        if(action==='close'){
+        if(action==='progress'){
+          const item=room.incoming
+          if(item?.id!==checkpoint.id || item.state!=='uploading' ||
+            Math.floor(4*item.loaded/item.size)>=checkpoint.quarter)return {ok:true}
+          item.loaded=checkpoint.loaded
+          item.updated_at=now()
+          result={ok:true}
+        }else if(action==='prepareFile'){
+          checkSize(room,data.size)
+          grant??=await prepare(data,room)
+          const file=uploadGrant(grant,code,auth)
+          const count=Number.isInteger(data.count)&&data.count>=1&&data.count<=50?data.count:1
+          const index=Number.isInteger(data.index)&&data.index>=1&&data.index<=count?data.index:1
+          room.incoming={id:file.id,name:file.name,size:file.size,index,count,loaded:0,state:'uploading',updated_at:now()}
+          result=grant
+        }else if(action==='stopUpload'){
+          const file=uploadGrant(data,code,auth)
+          if(room.incoming?.id!==file.id||room.incoming.state!=='uploading')return {ok:true}
+          room.incoming.state=data.cancelled===true?'cancelled':'failed'
+          room.incoming.updated_at=now()
+          result={ok:true}
+        }else if(action==='close'){
           room.closed=true
           result={closed:true}
         }else if(action==='leave'){
@@ -134,13 +197,30 @@ export async function sharing(data,auth) {
         }else if(action==='publish'||action==='shareClip'){
           if(!pending){
             const file=action==='publish'?await checkUpload(data.receipt,code):decode(data.jobId,'clip')
-            const id=file.id || uid()
+            const id=file.id || copying || uid()
             const path='files/'+code+'/'+id
             checkSize(room,file.size)
+            if(action==='shareClip'&&!copying){
+              // Blob copies don't provide byte events. Announce the work without
+              // claiming a percentage, then reload in case someone joined.
+              room.incoming={id,name:file.name,size:file.size,index:1,count:1,loaded:0,state:'copying',updated_at:now()}
+              try{
+                await put(roomKey(code),JSON.stringify(room),{...privateWrite,contentType:'application/json',ifMatch:etag})
+              }catch(error){
+                if(error instanceof BlobPreconditionFailedError)continue
+                throw error
+              }
+              copying=id
+              continue
+            }
             if(action==='shareClip')await copy(file.path,path,{...privateWrite,contentType:'video/mp4'})
             pending={path,id,name:file.name,size:file.size,created_at:now()}
           }
           if(room.files.some(f=>f.id===pending.id))return {file_id:pending.id}
+          if(room.incoming?.id===pending.id){
+            if(!['uploading','copying'].includes(room.incoming.state))fail(409,'This upload was cancelled.')
+            delete room.incoming
+          }
           checkSize(room,pending.size)
           room.files.push(pending)
           result={file_id:pending.id}
@@ -152,12 +232,23 @@ export async function sharing(data,auth) {
         if(e instanceof BlobPreconditionFailedError)continue
         throw e
       }
+      if(action==='join')return {...await roomView(room),...result}
       if(room.closed)await del([roomKey(code),...room.files.map(f=>f.path)])
       return result
     }
     fail(409,'Someone else updated the room. Please retry.')
   }catch(e){
-    if(pending && data.action==='shareClip')await del(pending.path).catch(()=>{})
+    if(copying){
+      try{
+        const {room,etag}=await load(code)
+        if(room.incoming?.id===copying){
+          room.incoming.state='failed'
+          room.incoming.updated_at=now()
+          await put(roomKey(code),JSON.stringify(room),{...privateWrite,contentType:'application/json',ifMatch:etag})
+          if(pending)await del(pending.path)
+        }
+      }catch{ /* Closed rooms and abandoned objects expire automatically. */ }
+    }
     throw e
   }
 }

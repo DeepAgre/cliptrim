@@ -39,6 +39,10 @@ Open <http://localhost:5173>. The API is at <http://localhost:8000>; interactive
 
 ## File sharing
 
+Receivers see the sender's current file, position in the batch, byte count and percentage. The progress bar measures the upload to the room. Each receiver starts their own download once the file is verified. A server-side copy of a trimmed clip shows a copying indicator. An explicit cancellation or failure replaces the progress bar with a message. If updates stop unexpectedly, the receiver sees a pause after 35 seconds and an interrupted transfer after two minutes.
+
+The sender reports progress approximately every two seconds. Open receiver tabs refresh more frequently during uploads, pause when hidden and refresh when visible again. The hosted version uses a per-transfer cache for byte counts and saves milestones in the private room record. Only the sender can report progress. Publishing a file still requires verification in storage.
+
 Open **File sharing** on the homepage to create a temporary room or join one with its eight-character code. The sender can select multiple files of any type; participants see new files automatically and can download independently. **Share clip to a room** appears after a trim completes and copies the finished MP4 directly into a room, without uploading it from the browser again.
 
 Rooms last one hour by default. Each room supports 50 files, 50 connected participants, files up to 500 MiB each, and 1 GiB of total files. The self-hosted Python server limits aggregate room storage to 2 GiB. Only the sender can upload or end the room. Anyone with the invite code or link can join and download. Downloads use short-lived file-specific links; files are served as attachments. The sender can close the panel while files remain available until expiry. Ending a room removes access and deletes its stored files.
