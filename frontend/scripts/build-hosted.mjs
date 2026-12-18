@@ -7,9 +7,9 @@ if (!process.env.BLOB_READ_WRITE_TOKEN) throw new Error('Connect the production 
 const arm = process.arch === 'arm64'
 const name = arm ? 'yt-dlp_linux_aarch64' : 'yt-dlp_linux'
 const checksum = arm
-  ? '08f4e51c5b8ed97db1a9ee4b0a30d4865472223f8ebb8684dc343f726e2cac31'
-  : 'babeaad74de6d6457ea026b3934fff8de57e0d65a353d93895957af07c427046'
-const result = await fetch('https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.06/' + name)
+  ? '13bfe554bc33a4c476a57f95484ddc3003a67d57381002ce2193005b84cbb81a'
+  : '57fb976d662123be366065e364f0f4a8924007c2988c7b1ca3b309201333cc7a'
+const result = await fetch('https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.12/' + name)
 if (!result.ok) throw new Error('Media tool download failed: ' + result.status)
 const data = Buffer.from(await result.arrayBuffer())
 if (createHash('sha256').update(data).digest('hex') !== checksum) throw new Error('Media tool checksum mismatch')
