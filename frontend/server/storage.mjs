@@ -10,6 +10,7 @@ const maxFile = 15 * 1024 ** 3
 const maxRoom = maxFile
 const multipartThreshold = 32 * 1024 ** 2
 const leaseSeconds = 180
+const roomSeconds = 24 * 60 * 60
 const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
 const privateWrite = { access:'private', addRandomSuffix:false, ttlDays:1 }
 const now = () => Math.floor(Date.now()/1000)
@@ -197,7 +198,7 @@ export async function sharing(data,auth) {
   if(data.action==='create'){
     const code=Array.from({length:8},()=>alphabet[randomInt(alphabet.length)]).join('')
     const host=mac(token)
-    const room={code,expires_at:now()+3600,host,active:{[host]:now()},seen:[browserKey(code,data.browserId)],files:[]}
+    const room={code,expires_at:now()+roomSeconds,host,active:{[host]:now()},seen:[browserKey(code,data.browserId)],files:[]}
     await put(roomKey(code),JSON.stringify(room),{...privateWrite,contentType:'application/json'})
     return {...snapshot(room),token,role:'sender'}
   }

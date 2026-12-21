@@ -2,6 +2,7 @@
 import argparse
 import json
 import secrets
+import time
 import subprocess
 import tempfile
 from pathlib import Path
@@ -80,6 +81,8 @@ def run(origin, checks):
         if "room" in checks:
             host_id, guest_id = secrets.token_hex(16), secrets.token_hex(16)
             sender = call("create", browserId=host_id)
+            require(86340 <= sender["expires_at"] - time.time() <= 86400,
+                    "Room lifetime is not 24 hours")
             code = sender["code"]
             try:
                 first = call("join", code=code)

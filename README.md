@@ -45,7 +45,7 @@ The sender reports progress approximately every two seconds. Open receiver tabs 
 
 Open **File sharing** on the homepage to create a temporary room or join one with its eight-character code. The sender can select multiple files of any type; participants see new files automatically and can download independently. **Share clip to a room** appears after a trim completes and copies the finished MP4 directly into a room, without uploading it from the browser again.
 
-Rooms last up to one hour by default and support 50 connected participants and 50 files. A file can be up to 15 GiB (16,106,127,360 bytes), with 15 GiB total per room. The Python server allows up to 30 GiB across rooms. Video trimming has its own 500 MiB input limit.
+Rooms last up to 24 hours by default and support 50 connected participants and 50 files. A file can be up to 15 GiB (16,106,127,360 bytes), with 15 GiB total per room. The Python server allows up to 30 GiB across rooms. Video trimming has its own 500 MiB input limit.
 
 Each new room starts empty with a random eight-character code. Leaving, dismissing File sharing, navigating away or refreshing ends your visit. Access tokens live only in memory. The server records a room-specific hash of an anonymous browser ID so that the same browser profile cannot redeem the code twice. Someone using another browser or clearing site data can appear as a new visitor. Keep invite links private.
 
@@ -55,7 +55,7 @@ For other devices to join, everyone must reach the same ClipTrim server through 
 
 | Variable | Default | Purpose |
 | --- | ---: | --- |
-| `SHARE_ROOM_TTL_SECONDS` | `3600` | Room lifetime |
+| `SHARE_ROOM_TTL_SECONDS` | `86400` | Room lifetime |
 | `SHARE_MAX_FILE_BYTES` | `16106127360` | Maximum size of one shared file |
 | `SHARE_MAX_ROOM_BYTES` | `16106127360` | Total file capacity per room |
 | `SHARE_MAX_TOTAL_BYTES` | `32212254720` | Aggregate sharing capacity |
