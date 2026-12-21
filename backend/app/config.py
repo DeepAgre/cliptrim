@@ -15,9 +15,9 @@ class Settings(BaseSettings):
     rate_limit_per_minute: int = 10
     max_upload_bytes: int = 524288000
     share_room_ttl_seconds: int = 3600
-    share_max_file_bytes: int = 4 * 1024**3
-    share_max_room_bytes: int = 4 * 1024**3
-    share_max_total_bytes: int = 8 * 1024**3
+    share_max_file_bytes: int = 15 * 1024**3
+    share_max_room_bytes: int = 15 * 1024**3
+    share_max_total_bytes: int = 30 * 1024**3
     share_max_rooms: int = 50
 
     @property

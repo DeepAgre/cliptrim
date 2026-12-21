@@ -2,7 +2,7 @@ import { createMultipartUpload, uploadPart, completeMultipartUpload } from '@ver
 
 export type MultipartGrant = {clientToken:string; pathname:string}
 
-// Slice on demand, keeping at most two parts in flight even for a 4 GB file.
+// Slice on demand, keeping at most two parts in flight even for a 15 GB file.
 export async function uploadParts({clientToken,pathname}:MultipartGrant, file:File,
                                   progress:(bytes:number)=>void, signal:AbortSignal){
   const partSize=32*1024**2

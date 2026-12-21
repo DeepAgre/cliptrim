@@ -45,7 +45,7 @@ The sender reports progress approximately every two seconds. Open receiver tabs 
 
 Open **File sharing** on the homepage to create a temporary room or join one with its eight-character code. The sender can select multiple files of any type; participants see new files automatically and can download independently. **Share clip to a room** appears after a trim completes and copies the finished MP4 directly into a room, without uploading it from the browser again.
 
-Rooms last up to one hour by default and support 50 connected participants and 50 files. A file can be up to 4 GiB (4,294,967,296 bytes), with 4 GiB total per room. The Python server allows up to 8 GiB across rooms. Video trimming has its own 500 MiB input limit.
+Rooms last up to one hour by default and support 50 connected participants and 50 files. A file can be up to 15 GiB (16,106,127,360 bytes), with 15 GiB total per room. The Python server allows up to 30 GiB across rooms. Video trimming has its own 500 MiB input limit.
 
 Each new room starts empty with a random eight-character code. Leaving, dismissing File sharing, navigating away or refreshing ends your visit. Access tokens live only in memory. The server records a room-specific hash of an anonymous browser ID so that the same browser profile cannot redeem the code twice. Someone using another browser or clearing site data can appear as a new visitor. Keep invite links private.
 
@@ -56,9 +56,9 @@ For other devices to join, everyone must reach the same ClipTrim server through 
 | Variable | Default | Purpose |
 | --- | ---: | --- |
 | `SHARE_ROOM_TTL_SECONDS` | `3600` | Room lifetime |
-| `SHARE_MAX_FILE_BYTES` | `4294967296` | Maximum size of one shared file |
-| `SHARE_MAX_ROOM_BYTES` | `4294967296` | Total file capacity per room |
-| `SHARE_MAX_TOTAL_BYTES` | `8589934592` | Aggregate sharing capacity |
+| `SHARE_MAX_FILE_BYTES` | `16106127360` | Maximum size of one shared file |
+| `SHARE_MAX_ROOM_BYTES` | `16106127360` | Total file capacity per room |
+| `SHARE_MAX_TOTAL_BYTES` | `32212254720` | Aggregate sharing capacity |
 | `SHARE_MAX_ROOMS` | `50` | Maximum active rooms |
 
 ## Docker
@@ -79,7 +79,7 @@ The browser uploads directly to a private Vercel Blob store with a time-limited 
 
 Local trim inputs are removed after processing. Clip download links expire after 15 minutes. The last exit or **End room** revokes room access and requests deletion of the shared copies. Abandoned rooms are checked on access. Private objects have a one-day deletion policy as a fallback. Storage cleanup can occur later than access expiry.
 
-Room metadata lives in private storage. Conditional updates guard simultaneous joins. The participant count reflects active sessions, including background tabs with a valid heartbeat. Function instances do not share rate counters. The [Hobby allowances](https://vercel.com/docs/vercel-blob/usage-and-pricing) for storage, requests, CPU, and data transfer limit how much media the site can process.
+Room metadata lives in private storage. Conditional updates guard simultaneous joins. The participant count reflects active sessions, including background tabs with a valid heartbeat. Function instances do not share rate counters. The [Hobby allowances](https://vercel.com/docs/vercel-blob/usage-and-pricing) include only 1 GB-month of Blob storage and 10 GB of monthly Blob downloads. A 15 GB upload or download can exhaust free usage. Use a storage plan with adequate capacity for reliable transfers at this size.
 
 Run `node scripts/smoke_multipart.mjs https://cliptrim-ashen.vercel.app` from the repository root with Node 24 to check a synthetic two-part upload, download integrity and revocation. The test uses about 33 MiB of download quota.
 

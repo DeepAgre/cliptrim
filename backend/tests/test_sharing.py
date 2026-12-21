@@ -188,8 +188,8 @@ def test_crashed_clients_expire_even_without_cleanup_worker(client, monkeypatch)
     assert not sharing.room_store.directory(code).exists()
 
 
-def test_four_gibibyte_reservation(client, monkeypatch):
-    limit = 4 * 1024**3
+def test_fifteen_gibibyte_reservation(client, monkeypatch):
+    limit = 15 * 1024**3
     for name in ("share_max_file_bytes", "share_max_room_bytes", "share_max_total_bytes"):
         monkeypatch.setattr(sharing.settings, name, limit)
     sender = create(client)

@@ -6,7 +6,7 @@ import { generateClientTokenFromReadWriteToken } from '@vercel/blob/client'
 import { getCache } from '@vercel/functions'
 
 const maxVideo = 500 * 1024 ** 2
-const maxFile = 4 * 1024 ** 3
+const maxFile = 15 * 1024 ** 3
 const maxRoom = maxFile
 const multipartThreshold = 32 * 1024 ** 2
 const leaseSeconds = 180
@@ -120,7 +120,7 @@ async function progress(data,code,auth){
 }
 function checkSize(room,size) {
   if (!Number.isSafeInteger(size) || size<1 || size>(room?maxFile:maxVideo))
-    fail(413,room?'Choose a nonempty file up to 4 GB.':'Choose a nonempty video up to 500 MB.')
+    fail(413,room?'Choose a nonempty file up to 15 GB.':'Choose a nonempty video up to 500 MB.')
   if (room && (room.files.length>=50 || snapshot(room).used_bytes+size>maxRoom))
     fail(413,'The room has reached its storage limit. Start another room.')
 }

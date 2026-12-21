@@ -84,7 +84,7 @@ def run(origin, checks):
             try:
                 first = call("join", code=code)
                 body = bytes(range(256)) * 20480
-                limit = 4 * 1024**3
+                limit = 15 * 1024**3
                 require(sender["max_file_bytes"] == sender["max_room_bytes"] == limit, "Unexpected room capacity")
                 rejected = client.post(endpoint, headers={"Authorization": "Bearer " + sender["token"]},
                                        json={"action":"prepareFile", "code":code, "name":"oversize.bin", "size":limit+1})
@@ -93,7 +93,7 @@ def run(origin, checks):
                 require("clientToken" in cancelled and "pathname" in cancelled, "Missing multipart permission")
                 before = call("status",first)["incoming"]
                 require(before["loaded"] == 0 and before["size"] == limit, "No large-file announcement")
-                print("PASS 4 GiB upload permission, announcement and over-limit rejection",flush=True)
+                print("PASS 15 GiB upload permission, announcement and over-limit rejection",flush=True)
                 call("stopUpload",sender,receipt=cancelled["receipt"],cancelled=True)
                 require(call("status",first)["incoming"]["state"]=="cancelled","Missing cancellation")
                 grant = call("prepareFile",sender,name="example.bin",size=len(body),index=1,count=2)
