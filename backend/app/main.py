@@ -94,21 +94,8 @@ async def unexpected_error(request: Request, exc: Exception):
 def extract_info(url: str) -> dict:
     opts = {"quiet": True, "no_warnings": True, "no_color": True, "noplaylist": True,
             "playlistend": 2, "socket_timeout": 20, "js_runtimes": {"node": {}}}
-    try:
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            return ydl.extract_info(url, download=False)
-    except yt_dlp.utils.DownloadError as exc:
-        host = (urlparse(url).hostname or "").lower()
-        if not (host == "youtube.com" or host.endswith(".youtube.com") or host == "youtu.be"):
-            raise
-        if "Sign in to confirm" not in str(exc):
-            raise
-        # Some public videos expose an embedded playback client even when the
-        # default anonymous client is rejected. Keep this fallback scoped to
-        # YouTube; other extractors have their own authentication behavior.
-        fallback = {**opts, "extractor_args": {"youtube": {"player_client": ["web_embedded", "android_vr"]}}}
-        with yt_dlp.YoutubeDL(fallback) as ydl:
-            return ydl.extract_info(url, download=False)
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        return ydl.extract_info(url, download=False)
 
 
 def cached_info(url: str) -> dict:
